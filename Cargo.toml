@@ -43,7 +43,7 @@ unused_dependencies = "allow"
 
 [dev-dependencies]
 assert_cmd = "2"
-axum = "0.7"
+axum = "0.8"
 libunftp = { version = "0.25", default-features = false, features = ["ring"] }
 unftp-core = "0.1"
 predicates = "3"

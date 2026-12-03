@@ -340,8 +340,8 @@ impl MockPackages {
         let state = Arc::new(MockState::new(base_url.clone()));
 
         let app = Router::new()
-            .route("/users/*rest", any(api))
-            .route("/orgs/*rest", any(api))
+            .route("/users/{*rest}", any(api))
+            .route("/orgs/{*rest}", any(api))
             .with_state(Arc::clone(&state));
 
         let handle = tokio::spawn(async move {
