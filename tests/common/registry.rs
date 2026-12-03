@@ -628,7 +628,7 @@ impl MockRegistry {
             .route("/token", get(token))
             .route("/v2", any(v2))
             .route("/v2/", any(v2))
-            .route("/v2/*rest", any(v2))
+            .route("/v2/{*rest}", any(v2))
             // Chunked upload tests send 4 MiB PATCH bodies; the default axum
             // body limit is smaller.
             .layer(DefaultBodyLimit::disable())
