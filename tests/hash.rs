@@ -41,6 +41,12 @@ fn write_temp(contents: &[u8]) -> (tempfile::TempDir, std::path::PathBuf) {
     (dir, path)
 }
 
+/// `digest` 0.11 no longer renders its output array with `{:x}`, so the
+/// independently computed reference is spelled out here.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 #[test]
 fn matches_known_vector() {
     let hashes = hash_reader(&b"abc"[..]).expect("hash reader");
@@ -66,7 +72,7 @@ fn streams_files_larger_than_one_buffer() {
     let contents: Vec<u8> = (0..(1024 * 1024 + 12_345))
         .map(|index| (index % 251) as u8)
         .collect();
-    let expected = format!("{:x}", Sha256::digest(&contents));
+    let expected = hex(&Sha256::digest(&contents));
 
     let (_dir, path) = write_temp(&contents);
     let hashes = hash_file(&path).expect("hash file");
