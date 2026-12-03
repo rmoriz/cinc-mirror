@@ -420,6 +420,14 @@ release binaries for Linux amd64/arm64 and macOS arm64. On pushes to `main` it
 publishes them, plus `SHA256SUMS`, on the rolling `latest` GitHub Release,
 replacing the previous build so only the current commit's binaries remain.
 
+`.github/workflows/ci-retry.yml` exists because GitHub-hosted macOS arm64
+capacity is thin: a job is occasionally cancelled while still queued (the
+annotation says the runner was not acquired "even after multiple attempts"),
+which reddens `ci` on a commit that is fine. After each finished `ci` run it
+counts jobs that ended `cancelled` with no runner assigned and, only if there
+are any, asks for a failed-only rerun — a real test failure never triggers it,
+and `run_attempt` stops after two retries.
+
 `.github/dependabot.yml` opens the dependency pull requests: the crate graph
 weekly (patch and minor grouped, majors one per crate) and the pinned actions
 weekly (grouped). The schedules sit in Europe/Berlin and carry a cooldown, so a
