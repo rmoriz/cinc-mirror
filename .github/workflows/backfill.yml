@@ -31,7 +31,7 @@ jobs:
     timeout-minutes: 360
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           # The ledger step below exports GIT_CONFIG_* for every git subprocess.
           # A persisted checkout credential would add a second Authorization
@@ -54,7 +54,7 @@ jobs:
       # though this workflow grants `packages: write`. Packages first created by
       # this workflow are linked automatically.
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
@@ -97,7 +97,7 @@ jobs:
 
       - name: Upload run events
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: backfill-${{ github.run_id }}-${{ github.run_attempt }}
           path: artifacts/
