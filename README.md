@@ -426,7 +426,9 @@ weekly (grouped). The schedules sit in Europe/Berlin and carry a cooldown, so a
 release has to be a few days old before it is proposed. Pull requests run the
 same `ci.yml` suite with a read-only token; the `msrv` job, not a Dependabot
 ignore rule, is what rejects a crate that raises its minimum Rust version above
-`rust-version` in `Cargo.toml`.
+`rust-version` in `Cargo.toml`. The one action ref Dependabot is told to leave
+alone is `dtolnay/rust-toolchain`: its ref is a Rust release, not an action tag,
+so an "update" from `1.89.0` points at a toolchain that does not exist.
 
 `.github/workflows/backfill.yml` is the only workflow that talks to the live
 Cinc upstream and GHCR. It runs every six hours, and can also be started with

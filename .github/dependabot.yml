@@ -64,3 +64,10 @@ updates:
         applies-to: version-updates
         patterns:
           - "*"
+    ignore:
+      # `dtolnay/rust-toolchain@1.89.0` is a Rust release, not an action tag.
+      # Dependabot reads the ref as a version and offered @1.120.0 (a toolchain
+      # that does not exist), which is what put the msrv job on a 404 download.
+      # The ref is pinned on purpose — 1.89 is the declared MSRV — and
+      # `@stable` needs no update at all.
+      - dependency-name: "dtolnay/rust-toolchain"
