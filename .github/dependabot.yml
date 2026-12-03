@@ -1,0 +1,66 @@
+# Dependabot keeps the two dependency surfaces current: the crate graph behind
+# Cargo.lock and the actions the workflows pin.
+#
+# The MSRV in Cargo.toml (`rust-version = "1.89"`) is the real ceiling. Dependabot
+# does not read `rust-version`, so a crate that lifts its own MSRV still arrives
+# as an ordinary update; the `msrv` job in ci.yml is what rejects it. That is
+# deliberate — do not add an ignore rule for it, it would hide the breakage
+# instead of surfacing it on the pull request that caused it.
+#
+# Dependabot pull requests run ci.yml with a read-only GITHUB_TOKEN and without
+# secrets, which is all this suite needs: `contents: read` plus the projects the
+# workflows build from source.
+
+version: 2
+
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:17" # off the hour, GitHub's scheduler is busy at :00
+      timezone: Europe/Berlin
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps"
+    labels:
+      - dependencies
+    cooldown:
+      default-days: 7 # a week for a bad release to be yanked upstream
+      semver-major-days: 30 # majors get read before they get merged
+    groups:
+      # Patch and minor bumps arrive as two reviewable pull requests instead of
+      # one per crate. Majors stay out of the groups: each gets its own PR, so a
+      # blocked major does not pin the routine updates behind it.
+      cargo-patch:
+        applies-to: version-updates
+        update-types:
+          - patch
+      cargo-minor:
+        applies-to: version-updates
+        update-types:
+          - minor
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:17"
+      timezone: Europe/Berlin
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci"
+    labels:
+      - dependencies
+      - github-actions
+    cooldown:
+      # A compromised action release is usually yanked within days; the delay
+      # keeps a fresh tag out of the workflows until it has survived that.
+      default-days: 7
+    groups:
+      actions:
+        applies-to: version-updates
+        patterns:
+          - "*"

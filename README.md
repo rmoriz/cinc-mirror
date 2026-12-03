@@ -420,6 +420,14 @@ release binaries for Linux amd64/arm64 and macOS arm64. On pushes to `main` it
 publishes them, plus `SHA256SUMS`, on the rolling `latest` GitHub Release,
 replacing the previous build so only the current commit's binaries remain.
 
+`.github/dependabot.yml` opens the dependency pull requests: the crate graph
+weekly (patch and minor grouped, majors one per crate) and the pinned actions
+weekly (grouped). The schedules sit in Europe/Berlin and carry a cooldown, so a
+release has to be a few days old before it is proposed. Pull requests run the
+same `ci.yml` suite with a read-only token; the `msrv` job, not a Dependabot
+ignore rule, is what rejects a crate that raises its minimum Rust version above
+`rust-version` in `Cargo.toml`.
+
 `.github/workflows/backfill.yml` is the only workflow that talks to the live
 Cinc upstream and GHCR. It runs every six hours, and can also be started with
 `workflow_dispatch` or a `backfill` `repository_dispatch`. Each run is bounded
