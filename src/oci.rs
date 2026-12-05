@@ -227,7 +227,8 @@ impl OciConfig {
 /// Cloning is not supported: the token cache is shared through `&self`, which
 /// is what the upload workers in the OCI target need.
 pub struct Registry {
-    registry: String,
+    /// Host (and port) this client talks to, e.g. `ghcr.io`.
+    host: String,
     base: Url,
     namespace: String,
     auth: OciAuth,
@@ -245,7 +246,7 @@ impl fmt::Debug for Registry {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Registry")
-            .field("registry", &self.registry)
+            .field("registry", &self.host)
             .field("namespace", &self.namespace)
             .field("auth", &self.auth)
             .finish_non_exhaustive()
@@ -317,7 +318,12 @@ impl Registry {
             });
         }
 
-        let base = registry_base(&registry, config.insecure_http)?;
+        let scheme = if config.insecure_http {
+            Scheme::Http
+        } else {
+            Scheme::Https
+        };
+        let base = registry_base(&registry, scheme)?;
         let host = base.host_str().ok_or_else(|| OciError::Config {
             reason: format!("registry `{registry}` has no host"),
         })?;
@@ -335,7 +341,7 @@ impl Registry {
             })?;
 
         Ok(Self {
-            registry: registry_name,
+            host: registry_name,
             base,
             namespace: config.namespace.trim().to_string(),
             auth: config.auth,
@@ -446,7 +452,7 @@ impl Registry {
     /// Registry host (and port) this client talks to.
     #[must_use]
     pub fn registry(&self) -> &str {
-        &self.registry
+        &self.host
     }
 
     /// Configured repository namespace.
@@ -474,7 +480,7 @@ impl Registry {
             .await?;
 
         let response = if response.status() == StatusCode::UNAUTHORIZED {
-            let challenge = challenge_of(&response, &self.registry)?;
+            let challenge = challenge_of(&response, &self.host)?;
             self.authorize_pinned(&self.namespace, &scope, &challenge)
                 .await?;
             let authorization = self.initial_authorization(&self.namespace, &scope);
@@ -620,7 +626,7 @@ impl Registry {
         }
         if truncated && !self.warned_page_cap.swap(true, Ordering::Relaxed) {
             warn!(
-                registry = self.registry.as_str(),
+                registry = self.host.as_str(),
                 repo, "the tag listing hit the page cap; the rest is not listed and waits for a later run"
             );
         }
@@ -712,7 +718,7 @@ impl Registry {
                 let digest = digest_header(&response);
                 if digest.is_none() && !self.warned_head_digest.swap(true, Ordering::Relaxed) {
                     warn!(
-                        registry = self.registry.as_str(),
+                        registry = self.host.as_str(),
                         repo,
                         "the registry answers a manifest HEAD without Docker-Content-Digest; the digest is unknown, so the plan holds the reference back and a delete treats it as absent"
                     );
@@ -753,7 +759,7 @@ impl Registry {
         let bytes = self.read_body(response, &Method::GET, url).await?;
         let body: TagListBody =
             serde_json::from_slice(&bytes).map_err(|error| OciError::Protocol {
-                registry: self.registry.clone(),
+                registry: self.host.clone(),
                 reason: format!("tag list at {url} is not valid JSON: {error}"),
             })?;
         Ok(Some(TagPage {
@@ -845,7 +851,7 @@ impl Registry {
         }
         let response = self.check_success(response, &Method::POST, &start).await?;
         let location = location_header(&response).ok_or_else(|| OciError::Protocol {
-            registry: self.registry.clone(),
+            registry: self.host.clone(),
             reason: format!("upload start at {start} returned no Location header"),
         })?;
         self.drain_body(response, &Method::POST, &start).await?;
@@ -860,9 +866,12 @@ impl Registry {
         offset: u64,
         chunk: &[u8],
     ) -> Result<u64, OciError> {
+        // A slice length always fits in `u64`: Rust pointers are at most 64
+        // bits wide.
+        let length = u64::try_from(chunk.len()).expect("a slice length fits in u64");
         let headers = [(
             "content-range",
-            format!("{}-{}", offset, offset + chunk.len() as u64 - 1),
+            format!("{}-{}", offset, offset + length - 1),
         )];
         let response = self
             .request(
@@ -882,7 +891,7 @@ impl Registry {
         if let Some(next) = next {
             *location = self.location_url(&next)?;
         }
-        Ok(offset + chunk.len() as u64)
+        Ok(offset + length)
     }
 
     /// Close the upload session with `PUT <location>?digest=<digest>`.
@@ -945,7 +954,7 @@ impl Registry {
         let bytes = self.read_body(response, &Method::GET, url).await?;
         let digest = reported.unwrap_or_else(|| format!("sha256:{}", sha256_hex(&bytes)));
         let manifest = serde_json::from_slice(&bytes).map_err(|error| OciError::Protocol {
-            registry: self.registry.clone(),
+            registry: self.host.clone(),
             reason: format!("manifest at {url} is not valid JSON: {error}"),
         })?;
         Ok((manifest, digest))
@@ -969,7 +978,7 @@ impl Registry {
             return Ok(response);
         }
 
-        let challenge = challenge_of(&response, &self.registry)?;
+        let challenge = challenge_of(&response, &self.host)?;
         self.forget_token(repo, scope);
         let authorization = self.authorize(repo, scope, &challenge).await?;
         let response = self
@@ -977,7 +986,7 @@ impl Registry {
             .await?;
         if response.status() == StatusCode::UNAUTHORIZED {
             return Err(AuthError::Unauthorized {
-                registry: self.registry.clone(),
+                registry: self.host.clone(),
             }
             .into());
         }
@@ -1190,7 +1199,7 @@ impl Registry {
             OciAuth::Bearer { token } => Ok(Credential::Bearer {
                 token: token.clone(),
             }),
-            OciAuth::Docker => docker_credential(&self.registry),
+            OciAuth::Docker => docker_credential(&self.host),
         }
     }
 
@@ -1201,7 +1210,7 @@ impl Registry {
         desired_scope: &str,
         challenge: &Challenge,
     ) -> Result<Option<String>, OciError> {
-        self.authorize_inner(repo, desired_scope, challenge, true)
+        self.authorize_inner(repo, desired_scope, challenge, ScopeSource::Challenge)
             .await
     }
 
@@ -1213,7 +1222,7 @@ impl Registry {
         desired_scope: &str,
         challenge: &Challenge,
     ) -> Result<Option<String>, OciError> {
-        self.authorize_inner(repo, desired_scope, challenge, false)
+        self.authorize_inner(repo, desired_scope, challenge, ScopeSource::Pinned)
             .await
     }
 
@@ -1222,7 +1231,7 @@ impl Registry {
         repo: &str,
         desired_scope: &str,
         challenge: &Challenge,
-        prefer_challenge_scope: bool,
+        scope_source: ScopeSource,
     ) -> Result<Option<String>, OciError> {
         let credential = self.resolve_credential()?;
 
@@ -1238,7 +1247,7 @@ impl Registry {
                     .get("realm")
                     .filter(|realm| !realm.is_empty())
                     .ok_or_else(|| AuthError::Challenge {
-                        registry: self.registry.clone(),
+                        registry: self.host.clone(),
                         reason: "bearer challenge without a realm".to_string(),
                     })?;
                 let scope = match challenge
@@ -1246,7 +1255,7 @@ impl Registry {
                     .get("scope")
                     .filter(|scope| !scope.is_empty())
                 {
-                    Some(scope) if prefer_challenge_scope => scope.as_str(),
+                    Some(scope) if scope_source == ScopeSource::Challenge => scope.as_str(),
                     _ => desired_scope,
                 };
                 let service = challenge.params.get("service").map(String::as_str);
@@ -1257,11 +1266,11 @@ impl Registry {
             }
             "basic" => credential.basic_authorization().map(Some).ok_or_else(|| {
                 OciError::from(AuthError::MissingCredentials {
-                    registry: self.registry.clone(),
+                    registry: self.host.clone(),
                 })
             }),
             other => Err(AuthError::Challenge {
-                registry: self.registry.clone(),
+                registry: self.host.clone(),
                 reason: format!("unsupported challenge scheme `{other}`"),
             }
             .into()),
@@ -1278,7 +1287,7 @@ impl Registry {
         desired_scope: &str,
     ) -> Result<String, OciError> {
         let mut url = Url::parse(realm).map_err(|error| AuthError::Challenge {
-            registry: self.registry.clone(),
+            registry: self.host.clone(),
             reason: format!("token realm `{realm}` is not a URL: {error}"),
         })?;
         {
@@ -1364,14 +1373,14 @@ impl Registry {
     // URLs -------------------------------------------------------------------
 
     fn url_for(&self, parts: &[&str]) -> Result<Url, OciError> {
-        self.build_url(parts, false)
+        self.build_url(parts, Trailing::Bare)
     }
 
     fn url_for_dir(&self, parts: &[&str]) -> Result<Url, OciError> {
-        self.build_url(parts, true)
+        self.build_url(parts, Trailing::Slash)
     }
 
-    fn build_url(&self, parts: &[&str], trailing_slash: bool) -> Result<Url, OciError> {
+    fn build_url(&self, parts: &[&str], trailing: Trailing) -> Result<Url, OciError> {
         let mut url = self.base.clone();
         url.set_query(None);
         url.set_fragment(None);
@@ -1396,7 +1405,7 @@ impl Registry {
                     segments.push(segment);
                 }
             }
-            if trailing_slash {
+            if trailing == Trailing::Slash {
                 segments.push("");
             }
         }
@@ -1413,7 +1422,7 @@ impl Registry {
                 .base
                 .join(location)
                 .map_err(|error| OciError::Protocol {
-                    registry: self.registry.clone(),
+                    registry: self.host.clone(),
                     reason: format!("cannot resolve upload location `{location}`: {error}"),
                 })?,
         };
@@ -1422,12 +1431,38 @@ impl Registry {
             || url.port_or_known_default() != self.base.port_or_known_default()
         {
             return Err(OciError::Protocol {
-                registry: self.registry.clone(),
+                registry: self.host.clone(),
                 reason: format!("refusing upload location `{url}`: it leaves the registry"),
             });
         }
         Ok(url)
     }
+}
+
+/// Whether a generated URL keeps a trailing slash.
+///
+/// A registry collection (`.../blobs/uploads/`) is named with the slash, an
+/// object (`.../manifests/<tag>`) without; the two are different resources, so
+/// the caller has to say which one it wants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trailing {
+    /// End the path with a slash, naming a collection.
+    Slash,
+    /// End at the last segment, naming one object.
+    Bare,
+}
+
+/// Which scope a bearer token is requested for.
+///
+/// A normal request accepts the scope the registry advertised in its
+/// challenge. A probe pins its own scope instead: it wants to learn whether
+/// the credentials work, not what a particular call happens to need.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScopeSource {
+    /// Ask for the scope the registry advertised.
+    Challenge,
+    /// Ask for the scope this client needs, whatever was advertised.
+    Pinned,
 }
 
 /// Why a request failed at the transport level.
@@ -1847,10 +1882,22 @@ pub fn package_layer_digest(manifest: &Value) -> Option<String> {
     first
 }
 
-fn registry_base(registry: &str, insecure_http: bool) -> Result<Url, OciError> {
+/// The cleartext-HTTP switch for a registry address.
+///
+/// Cleartext is only for local registries and tests; every real registry is
+/// reached over HTTPS, so the caller has to name the exception.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scheme {
+    /// Talk HTTPS, the only scheme a real registry is reached over.
+    Https,
+    /// Talk cleartext HTTP to a local registry.
+    Http,
+}
+
+fn registry_base(registry: &str, scheme: Scheme) -> Result<Url, OciError> {
     let candidate = if registry.contains("://") {
         registry.trim_end_matches('/').to_string()
-    } else if insecure_http {
+    } else if scheme == Scheme::Http {
         format!("http://{}", registry.trim_end_matches('/'))
     } else {
         format!("https://{}", registry.trim_end_matches('/'))
@@ -1862,7 +1909,7 @@ fn registry_base(registry: &str, insecure_http: bool) -> Result<Url, OciError> {
 
     match url.scheme() {
         "https" => {}
-        "http" if insecure_http => {}
+        "http" if scheme == Scheme::Http => {}
         "http" => {
             return Err(OciError::Config {
                 reason: format!(
@@ -2350,13 +2397,13 @@ mod tests {
 
     #[test]
     fn cleartext_registries_need_the_explicit_opt_in() {
-        let error = registry_base("http://127.0.0.1:5000", false).expect_err("cleartext");
+        let error = registry_base("http://127.0.0.1:5000", Scheme::Https).expect_err("cleartext");
         assert!(matches!(error, OciError::Config { .. }));
 
-        let local = registry_base("http://127.0.0.1:5000", true).expect("local registry");
+        let local = registry_base("http://127.0.0.1:5000", Scheme::Http).expect("local registry");
         assert_eq!(local.scheme(), "http");
 
-        let remote = registry_base("ghcr.io", false).expect("remote registry");
+        let remote = registry_base("ghcr.io", Scheme::Https).expect("remote registry");
         assert_eq!(remote.as_str(), "https://ghcr.io/");
     }
 

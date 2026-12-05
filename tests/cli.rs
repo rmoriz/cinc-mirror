@@ -53,11 +53,7 @@ remote = {remote:?}
 
 /// A ledger store configuration for the state directory of `config`.
 fn store_for(state: &Path, remote: &str) -> LedgerStore {
-    LedgerStore::new(
-        state.join("ledger-repo"),
-        remote.to_string(),
-        "ledger".to_string(),
-    )
+    LedgerStore::new(&state.join("ledger-repo"), remote, "ledger")
 }
 
 /// The binary under test, with CI/credential variables removed so a developer

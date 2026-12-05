@@ -114,11 +114,25 @@ fn write_package(bytes: &[u8]) -> (tempfile::TempDir, std::path::PathBuf) {
     (dir, path)
 }
 
-fn target_config(name: &str, kind: TargetKind, enabled: bool, mock: &MockRegistry) -> TargetConfig {
+/// Whether a configured target takes part in a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetState {
+    /// The target publishes.
+    Enabled,
+    /// The target is configured but skipped.
+    Disabled,
+}
+
+fn target_config(
+    name: &str,
+    kind: TargetKind,
+    state: TargetState,
+    mock: &MockRegistry,
+) -> TargetConfig {
     TargetConfig {
         name: name.to_string(),
         kind,
-        enabled,
+        enabled: state == TargetState::Enabled,
         registry: Some(mock.registry_name()),
         namespace: Some(NAMESPACE.to_string()),
         url: None,
@@ -144,6 +158,10 @@ fn stored_manifest(mock: &MockRegistry, reference: &str) -> Value {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one publication scenario end to end: manifest, layers and annotations are checked in one pass"
+)]
 async fn put_writes_expected_manifest_and_annotations() {
     let mock = MockRegistry::start(MockAuth::Anonymous).await;
     let target = target_for(&mock);
@@ -453,7 +471,7 @@ async fn superseded_artifact_uses_suffixed_tag() {
     let mock = MockRegistry::start(MockAuth::Anonymous).await;
     let target = target_for(&mock);
     let bytes = b"the replacement bytes".as_slice();
-    let artifact = artifact_for(bytes).with_superseded(true);
+    let artifact = artifact_for(bytes).mark_superseded();
     let (_dir, path) = write_package(bytes);
 
     let outcome = target.put(&artifact, &path).await.expect("put");
@@ -585,7 +603,7 @@ async fn ledger_round_trip_keeps_the_metadata_layer_digest() {
         "the round trip must be field-identical"
     );
 
-    let superseded = reconstructed.with_superseded(true);
+    let superseded = reconstructed.mark_superseded();
     target
         .put(&superseded, &path)
         .await
@@ -604,7 +622,7 @@ async fn put_skips_blobs_the_registry_already_has() {
     let target = target_for(&mock);
     let bytes = b"the verified package bytes".as_slice();
     let canonical = artifact_for(bytes);
-    let superseded = artifact_for(bytes).with_superseded(true);
+    let superseded = artifact_for(bytes).mark_superseded();
     let (_dir, path) = write_package(bytes);
 
     target.put(&canonical, &path).await.expect("canonical put");
@@ -673,9 +691,9 @@ async fn probe_checks_the_registry_without_writing() {
 async fn target_set_builds_enabled_targets_in_config_order() {
     let mock = MockRegistry::start(MockAuth::Anonymous).await;
     let config = config_with(vec![
-        target_config("first", TargetKind::Oci, true, &mock),
-        target_config("disabled", TargetKind::Oci, false, &mock),
-        target_config("second", TargetKind::Oci, true, &mock),
+        target_config("first", TargetKind::Oci, TargetState::Enabled, &mock),
+        target_config("disabled", TargetKind::Oci, TargetState::Disabled, &mock),
+        target_config("second", TargetKind::Oci, TargetState::Enabled, &mock),
     ]);
 
     let set = TargetSet::from_config(&config).expect("target set");

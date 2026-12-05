@@ -29,7 +29,10 @@ fn policy(id: &str, project: &str, channel: &str) -> ProjectPolicy {
 }
 
 fn overrides(values: &[&str]) -> Vec<String> {
-    values.iter().map(|value| value.to_string()).collect()
+    values
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect()
 }
 
 /// The test binary Cargo built for this integration test.
@@ -309,13 +312,13 @@ fn empty_config_uses_documented_defaults() {
     );
     assert_eq!(config.metadata_transport, TransportKind::Https);
     assert_eq!(config.min_version, None);
-    assert!(config.projects.is_empty());
-    assert!(config.targets.is_empty());
+    assert_eq!(config.projects, Vec::<cinc_mirror::ProjectPolicy>::new());
+    assert_eq!(config.targets, Vec::<cinc_mirror::TargetConfig>::new());
     assert_eq!(config.ledger.branch, "ledger");
     assert_eq!(config.ledger.remote, "origin");
 
     let empty = validated("").expect("an empty config file is valid");
-    assert!(empty.projects.is_empty());
+    assert_eq!(empty.projects, Vec::<cinc_mirror::ProjectPolicy>::new());
 }
 
 #[test]
@@ -737,8 +740,8 @@ fn loads_the_shipped_example_config() {
     let config = Config::load(Some(&path)).expect("example config parses");
     config.validate().expect("example config is valid");
 
-    assert!(!config.projects.is_empty());
-    assert!(!config.targets.is_empty());
+    assert_ne!(config.projects, Vec::<cinc_mirror::ProjectPolicy>::new());
+    assert_ne!(config.targets, Vec::<cinc_mirror::TargetConfig>::new());
 }
 
 #[test]

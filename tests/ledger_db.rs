@@ -197,6 +197,10 @@ fn appends_and_materializes_artifact_and_publication() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one pending-row scenario: every exclusion reason is set up once and asserted in one pass"
+)]
 fn pending_excludes_satisfied_and_superseded_rows() {
     let (_dir, mut ledger) = open();
 
@@ -388,10 +392,10 @@ fn a_pruned_event_for_an_unknown_artifact_changes_nothing() {
         ))
         .expect("pruned for an unknown artifact");
 
-    assert!(ledger
-        .publications("ghcr")
-        .expect("publications")
-        .is_empty());
+    assert_eq!(
+        ledger.publications("ghcr").expect("publications"),
+        Vec::<cinc_mirror::Publication>::new()
+    );
 }
 
 #[test]
@@ -416,10 +420,10 @@ fn a_prune_failed_event_is_recorded_without_touching_a_row() {
         ))
         .expect("prune_failed");
 
-    assert!(ledger
-        .publications("ghcr")
-        .expect("publications")
-        .is_empty());
+    assert_eq!(
+        ledger.publications("ghcr").expect("publications"),
+        Vec::<cinc_mirror::Publication>::new()
+    );
     assert_eq!(ledger.event_count().expect("event count"), 2);
 }
 
@@ -476,7 +480,7 @@ fn hash_change_opens_single_incident_per_hash_pair() {
     assert_eq!(new_row.artifact.raw_arch, "x86_64");
 
     let open = ledger
-        .incidents(IncidentFilter::open())
+        .incidents(&IncidentFilter::open())
         .expect("open incidents");
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].kind, IncidentKind::HashChanged);
@@ -512,7 +516,7 @@ fn hash_change_opens_single_incident_per_hash_pair() {
     ledger.append(&hash_change).expect("duplicate append");
     assert_eq!(
         ledger
-            .incidents(IncidentFilter::open())
+            .incidents(&IncidentFilter::open())
             .expect("open incidents")
             .len(),
         1,
@@ -521,7 +525,7 @@ fn hash_change_opens_single_incident_per_hash_pair() {
     assert_eq!(ledger.event_count().expect("event count"), 3);
 
     let open = ledger
-        .incidents(IncidentFilter {
+        .incidents(&IncidentFilter {
             kind: Some(IncidentKind::HashChanged),
             ..IncidentFilter::default()
         })
@@ -701,7 +705,7 @@ fn incident_open_and_ack_update_the_row() {
         .expect("incident_opened");
 
     let open = ledger
-        .incidents(IncidentFilter::open())
+        .incidents(&IncidentFilter::open())
         .expect("open incidents");
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].id, "tag-conflict-1");
@@ -726,7 +730,7 @@ fn incident_open_and_ack_update_the_row() {
         .expect("incident_acked");
 
     let all = ledger
-        .incidents(IncidentFilter::default())
+        .incidents(&IncidentFilter::default())
         .expect("all incidents");
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].state, IncidentState::Acked);
@@ -738,10 +742,12 @@ fn incident_open_and_ack_update_the_row() {
         all[0].issue_url.as_deref(),
         Some("https://example.invalid/issues/1")
     );
-    assert!(ledger
-        .incidents(IncidentFilter::open())
-        .expect("open incidents")
-        .is_empty());
+    assert_eq!(
+        ledger
+            .incidents(&IncidentFilter::open())
+            .expect("open incidents"),
+        Vec::<cinc_mirror::Incident>::new()
+    );
 }
 
 #[test]
@@ -771,7 +777,7 @@ fn an_unrecoverable_publication_names_its_incident_for_the_replay() {
         .expect("publication_unrecoverable");
 
     let incidents = ledger
-        .incidents(IncidentFilter::default())
+        .incidents(&IncidentFilter::default())
         .expect("incidents");
     assert_eq!(incidents.len(), 1);
     assert_eq!(incidents[0].id, "unrecoverable-0123456789abcdef");
@@ -803,7 +809,7 @@ fn an_ack_without_an_opened_event_is_kept_as_a_stub() {
         .expect("incident_acked");
 
     let all = ledger
-        .incidents(IncidentFilter::default())
+        .incidents(&IncidentFilter::default())
         .expect("all incidents");
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].id, "tag_conflict-0123456789abcdef");
@@ -813,10 +819,12 @@ fn an_ack_without_an_opened_event_is_kept_as_a_stub() {
         all[0].issue_url.as_deref(),
         Some("https://example.invalid/issues/7")
     );
-    assert!(ledger
-        .incidents(IncidentFilter::open())
-        .expect("open incidents")
-        .is_empty());
+    assert_eq!(
+        ledger
+            .incidents(&IncidentFilter::open())
+            .expect("open incidents"),
+        Vec::<cinc_mirror::Incident>::new()
+    );
 }
 
 #[test]
@@ -1055,6 +1063,10 @@ fn schema_migrates_from_empty_and_is_rerunnable() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one rebuild scenario: every derived table is checked against the events replayed in one pass"
+)]
 fn materialize_rebuilds_derived_state() {
     let (_dir, mut ledger) = open();
     let old = artifact("19.4.46", 'a');
@@ -1165,7 +1177,7 @@ fn materialize_rebuilds_derived_state() {
     let pending_before = ledger.pending("ghcr").expect("pending");
     let publications_before = ledger.publications("ghcr").expect("publications");
     let incidents_before = ledger
-        .incidents(IncidentFilter::default())
+        .incidents(&IncidentFilter::default())
         .expect("incidents");
     let run_before = ledger.run("run-1").expect("run query");
     let cursor_before = ledger.cursor("fp-1").expect("cursor query");
@@ -1183,7 +1195,7 @@ fn materialize_rebuilds_derived_state() {
     );
     assert_eq!(
         ledger
-            .incidents(IncidentFilter::default())
+            .incidents(&IncidentFilter::default())
             .expect("incidents"),
         incidents_before
     );
@@ -1353,7 +1365,10 @@ fn run_queries_and_cursor_clearing_are_exact() {
     assert_eq!(run_one[0].seq, 1);
     assert_eq!(run_one[1].seq, 2);
 
-    assert!(ledger.events_since(cursor).expect("tail").is_empty());
+    assert_eq!(
+        ledger.events_since(cursor).expect("tail"),
+        Vec::<cinc_mirror::Event>::new()
+    );
     ledger
         .append(&seen("run-3", 1, &first, 10))
         .expect("later event");

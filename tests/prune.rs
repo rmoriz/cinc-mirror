@@ -77,7 +77,7 @@ struct Capture;
 impl std::io::Write for Capture {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
         LOGS.lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .extend_from_slice(buffer);
         Ok(buffer.len())
     }
@@ -90,7 +90,7 @@ impl std::io::Write for Capture {
 /// Hands out [`Capture`] writers.
 struct MakeCapture;
 
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for MakeCapture {
+impl tracing_subscriber::fmt::MakeWriter<'_> for MakeCapture {
     type Writer = Capture;
 
     fn make_writer(&self) -> Capture {
@@ -122,12 +122,17 @@ async fn log_guard() -> tokio::sync::MutexGuard<'static, ()> {
 
 /// Everything warned since the last [`log_guard`].
 fn warnings() -> String {
-    String::from_utf8_lossy(&LOGS.lock().unwrap_or_else(|error| error.into_inner())).into_owned()
+    String::from_utf8_lossy(
+        &LOGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+    .into_owned()
 }
 
 fn clear_warnings() {
     LOGS.lock()
-        .unwrap_or_else(|error| error.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clear();
 }
 
@@ -384,10 +389,10 @@ async fn a_version_created_after_the_cutoff_survives() {
         Utc::now() - ChronoDuration::hours(2),
     );
     mock.seed_version("mirror/cinc", &[], Utc::now() + ChronoDuration::hours(2));
-    let state = tempfile::tempdir().expect("state dir");
-    let ledger = Ledger::open(state.path()).expect("ledger");
+    let dir = tempfile::tempdir().expect("state dir");
+    let ledger = Ledger::open(dir.path()).expect("ledger");
 
-    let ctx = packages_context(state.path(), ledger, &mock);
+    let ctx = packages_context(dir.path(), ledger, &mock);
     let report = prune(&ctx, &[PROJECT], &Wanted::default(), Opts::default()).await;
 
     assert_eq!(report.pruned, 1, "{report:?}");
@@ -443,7 +448,7 @@ async fn a_project_without_crawled_artifacts_is_emptied_and_warned_about_once() 
         deleted, expected,
         "the wanted and the protected version die"
     );
-    assert!(mock.versions_for("mirror/cinc").is_empty());
+    assert_eq!(mock.versions_for("mirror/cinc"), Vec::<String>::new());
     assert_eq!(
         warnings().matches("has no crawled artifacts").count(),
         1,
@@ -472,7 +477,7 @@ async fn a_held_back_project_is_untouched() {
     .await;
 
     assert_eq!(report.pruned, 0);
-    assert!(mock.deleted().is_empty());
+    assert_eq!(mock.deleted(), Vec::<u64>::new());
 }
 
 #[tokio::test]
@@ -525,7 +530,7 @@ async fn a_403_aborts_the_project_and_leaves_the_budget_unspent() {
         vec!["ghcr".to_string()],
         "the refused listing names its target"
     );
-    assert!(mock.deleted().is_empty());
+    assert_eq!(mock.deleted(), Vec::<u64>::new());
     assert_eq!(
         warnings().matches("abandoning the project").count(),
         1,
@@ -879,13 +884,13 @@ async fn a_version_with_one_wanted_tag_survives_the_prune() {
         Utc::now() - ChronoDuration::hours(2),
     );
     assert!(version > 0);
-    let state = tempfile::tempdir().expect("state dir");
-    let ledger = Ledger::open(state.path()).expect("ledger");
+    let dir = tempfile::tempdir().expect("state dir");
+    let ledger = Ledger::open(dir.path()).expect("ledger");
     let wanted = Wanted {
         tags: [wanted_tag.to_string()].into_iter().collect(),
     };
 
-    let ctx = packages_context(state.path(), ledger, &mock);
+    let ctx = packages_context(dir.path(), ledger, &mock);
     let report = prune(&ctx, &[PROJECT], &wanted, Opts::default()).await;
 
     assert_eq!(report.pruned, 0, "{report:?}");

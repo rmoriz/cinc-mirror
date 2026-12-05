@@ -19,13 +19,14 @@
 //! `RUST_LOG=debug` names the paths.
 //!
 //! The result is deterministic: versions descending, then platform,
-//! platform_version, architecture and basename ascending. Two different digests
+//! `platform_version`, architecture and basename ascending. Two different digests
 //! under one descriptive tag are an upstream anomaly, not a failed run: the
 //! first artifact keeps the tag, the next one is published under the tag plus
 //! its digest, and the pair is reported as a [`TagCollision`] for the incident
 //! flow.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::BuildHasher;
 
 use thiserror::Error;
 
@@ -89,10 +90,10 @@ pub struct TagCollision {
 /// [`CrawlError::Metadata`] when a metadata document cannot be fetched or
 /// parsed, and [`CrawlError::Artifact`] when the metadata contradicts the
 /// crawl context.
-pub async fn crawl(
+pub async fn crawl<S: BuildHasher>(
     source: &Source,
     policy: &ResolvedPolicy,
-    overrides: &HashMap<String, String>,
+    overrides: &HashMap<String, String, S>,
 ) -> Result<CrawlOutcome, CrawlError> {
     let mut outcome = CrawlOutcome::default();
     let mut keys = HashSet::new();
@@ -174,9 +175,9 @@ pub async fn crawl(
 /// order a known pair the other way round; reusing the stored reference keeps
 /// the artifact where the mirror published it instead of moving it to the plain
 /// tag (and onto the other member's bytes) a second time.
-pub fn collect_tag_collisions<'a>(
+pub fn collect_tag_collisions<'a, S: BuildHasher>(
     artifacts: impl IntoIterator<Item = &'a mut Artifact>,
-    overrides: &HashMap<String, String>,
+    overrides: &HashMap<String, String, S>,
 ) -> Vec<TagCollision> {
     let mut tags = BTreeMap::new();
     let mut collisions = Vec::new();
@@ -247,7 +248,7 @@ async fn list_dirs(source: &Source, dir: &str) -> Result<Vec<String>, CrawlError
     Ok(names)
 }
 
-/// Fetch every metadata document in one platform_version directory.
+/// Fetch every metadata document in one `platform_version` directory.
 async fn artifacts_in_dir(
     source: &Source,
     policy: &ResolvedPolicy,

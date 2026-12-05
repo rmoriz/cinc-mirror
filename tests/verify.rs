@@ -32,7 +32,11 @@ async fn deep_verify_hashes_local_blobs() {
     let package = b"the verified package bytes".to_vec();
     let artifact = package_artifact(&package, "19.4.46");
     publish(targets.all()[0].as_ref(), &artifact, &package).await;
-    seed_artifact(&mut ledger, &artifact, Some(package.len() as u64));
+    seed_artifact(
+        &mut ledger,
+        &artifact,
+        Some(u64::try_from(package.len()).expect("package fits in u64")),
+    );
     seed_published(&mut ledger, &artifact, "rsync", 1);
 
     let blob = store_blob(state.path(), &package);
@@ -73,7 +77,11 @@ async fn deep_verify_skips_local_gc_rows() {
     let package = b"a package that was published and then collected".to_vec();
     let artifact = package_artifact(&package, "19.4.46");
     publish(targets.all()[0].as_ref(), &artifact, &package).await;
-    seed_artifact(&mut ledger, &artifact, Some(package.len() as u64));
+    seed_artifact(
+        &mut ledger,
+        &artifact,
+        Some(u64::try_from(package.len()).expect("package fits in u64")),
+    );
     seed_published(&mut ledger, &artifact, "rsync", 1);
 
     let blob = store_blob(state.path(), &package);
@@ -176,7 +184,11 @@ async fn a_pending_artifact_is_not_a_remote_finding() {
     // publication whose remote state could be compared.
     let package = b"a package the mirror has not published yet".to_vec();
     let artifact = package_artifact(&package, "19.4.46");
-    seed_artifact(&mut ledger, &artifact, Some(package.len() as u64));
+    seed_artifact(
+        &mut ledger,
+        &artifact,
+        Some(u64::try_from(package.len()).expect("package fits in u64")),
+    );
     store_blob(state.path(), &package);
 
     let targets = || TargetSet::from_targets(vec![Arc::new(rsync_target("rsync", root.path()))]);
@@ -229,7 +241,11 @@ async fn a_pruned_publication_is_not_a_verify_finding() {
     let package = b"a package the retention prune deleted".to_vec();
     let artifact = package_artifact(&package, "19.4.46");
     publish(targets.all()[0].as_ref(), &artifact, &package).await;
-    seed_artifact(&mut ledger, &artifact, Some(package.len() as u64));
+    seed_artifact(
+        &mut ledger,
+        &artifact,
+        Some(u64::try_from(package.len()).expect("package fits in u64")),
+    );
     seed_published(&mut ledger, &artifact, "rsync", 1);
 
     // The prune deleted the published files on the target.
@@ -334,7 +350,8 @@ async fn sampling_is_deterministic_and_bounded() {
     let mut ledger = Ledger::open(state.path()).expect("ledger");
     let root = tempfile::tempdir().expect("rsync root");
     let recorder = RecordingTarget::new("rsync", root.path());
-    let targets = TargetSet::from_targets(vec![recorder.clone()]);
+    let target = Arc::clone(&recorder);
+    let targets = TargetSet::from_targets(vec![target]);
 
     for index in 1..=6 {
         let version = format!("18.0.{index}");

@@ -309,7 +309,12 @@ pub async fn run(ctx: &Ctx, opts: RepairOpts) -> Result<RepairReport, RepairErro
 
         // The local copy is checked even when every remote is healthy: a deep
         // verification finding must be repairable on its own.
-        let check = local_check(ctx, &artifact, row.local)?;
+        let copy = if row.local {
+            LocalCopy::Expected
+        } else {
+            LocalCopy::NotExpected
+        };
+        let check = local_check(ctx, &artifact, copy)?;
         let local_repair = if check.problem != LocalProblem::None {
             check.problem
         } else if !broken.is_empty() && !check.usable {
@@ -332,66 +337,8 @@ pub async fn run(ctx: &Ctx, opts: RepairOpts) -> Result<RepairReport, RepairErro
             break;
         }
 
-        match local_repair {
-            LocalProblem::None => {}
-            LocalProblem::Corrupt | LocalProblem::Missing => {
-                let description = if local_repair == LocalProblem::Corrupt {
-                    "replaced a corrupt local blob"
-                } else {
-                    "refetched a missing local blob"
-                };
-                match repair_local(ctx, &artifact, &seq).await? {
-                    LocalState::Ready => {
-                        report.examined += 1;
-                        report.record(local_action(
-                            &artifact,
-                            RepairOutcome::Repaired,
-                            description,
-                        ));
-                    }
-                    LocalState::Unrecoverable { incident, reason } => {
-                        report.examined += 1;
-                        report.record(local_action(
-                            &artifact,
-                            RepairOutcome::Unrecoverable,
-                            &format!("{reason}; incident {incident}"),
-                        ));
-                        for target in broken {
-                            append_unrecoverable(
-                                ctx,
-                                &artifact,
-                                target.as_ref(),
-                                &reason,
-                                &incident,
-                                &seq,
-                            )
-                            .await?;
-                            report.examined += 1;
-                            report.record(RepairAction {
-                                artifact_key: artifact.key(),
-                                target: target.name().to_string(),
-                                outcome: RepairOutcome::Unrecoverable,
-                                detail: format!("{reason}; incident {incident}"),
-                            });
-                        }
-                        continue;
-                    }
-                    LocalState::Failed { reason } => {
-                        report.examined += 1;
-                        report.record(local_action(&artifact, RepairOutcome::Failed, &reason));
-                        for target in broken {
-                            report.examined += 1;
-                            report.record(RepairAction {
-                                artifact_key: artifact.key(),
-                                target: target.name().to_string(),
-                                outcome: RepairOutcome::Failed,
-                                detail: reason.clone(),
-                            });
-                        }
-                        continue;
-                    }
-                }
-            }
+        if !apply_local_repair(ctx, &artifact, &broken, local_repair, &seq, &mut report).await? {
+            continue;
         }
 
         if broken.is_empty() {
@@ -407,6 +354,71 @@ pub async fn run(ctx: &Ctx, opts: RepairOpts) -> Result<RepairReport, RepairErro
     }
 
     Ok(report)
+}
+
+/// Repair the local blob and report the outcome.
+///
+/// Returns whether the row still has broken publications to repair. A failed or
+/// unrecoverable refill reports every target with the same reason and leaves
+/// nothing else to do.
+async fn apply_local_repair(
+    ctx: &Ctx,
+    artifact: &Artifact,
+    broken: &[&Arc<dyn Target>],
+    problem: LocalProblem,
+    seq: &Seq,
+    report: &mut RepairReport,
+) -> Result<bool, RepairError> {
+    let (LocalProblem::Corrupt | LocalProblem::Missing) = problem else {
+        return Ok(true);
+    };
+    let description = if problem == LocalProblem::Corrupt {
+        "replaced a corrupt local blob"
+    } else {
+        "refetched a missing local blob"
+    };
+
+    match repair_local(ctx, artifact, seq).await? {
+        LocalState::Ready => {
+            report.examined += 1;
+            report.record(local_action(artifact, RepairOutcome::Repaired, description));
+            Ok(true)
+        }
+        LocalState::Unrecoverable { incident, reason } => {
+            report.examined += 1;
+            report.record(local_action(
+                artifact,
+                RepairOutcome::Unrecoverable,
+                &format!("{reason}; incident {incident}"),
+            ));
+            for target in broken {
+                append_unrecoverable(ctx, artifact, target.as_ref(), &reason, &incident, seq)
+                    .await?;
+                report.examined += 1;
+                report.record(RepairAction {
+                    artifact_key: artifact.key(),
+                    target: target.name().to_string(),
+                    outcome: RepairOutcome::Unrecoverable,
+                    detail: format!("{reason}; incident {incident}"),
+                });
+            }
+            Ok(false)
+        }
+        LocalState::Failed { reason } => {
+            report.examined += 1;
+            report.record(local_action(artifact, RepairOutcome::Failed, &reason));
+            for target in broken {
+                report.examined += 1;
+                report.record(RepairAction {
+                    artifact_key: artifact.key(),
+                    target: target.name().to_string(),
+                    outcome: RepairOutcome::Failed,
+                    detail: reason.clone(),
+                });
+            }
+            Ok(false)
+        }
+    }
 }
 
 /// What, if anything, is wrong with the local blob the ledger records.
@@ -430,10 +442,20 @@ struct LocalCheck {
     problem: LocalProblem,
 }
 
-/// Check the local copy `local` promises.
-fn local_check(ctx: &Ctx, artifact: &Artifact, local: bool) -> Result<LocalCheck, RepairError> {
+/// Whether the ledger still records a local blob for the artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalCopy {
+    /// The ledger records one, so the store has to hold it.
+    Expected,
+    /// The ledger recorded a deliberate `local_gc`; the store's absence is not
+    /// a problem.
+    NotExpected,
+}
+
+/// Check the local copy `copy` promises.
+fn local_check(ctx: &Ctx, artifact: &Artifact, copy: LocalCopy) -> Result<LocalCheck, RepairError> {
     let usable = ctx.store.verify(&artifact.sha256)?;
-    let problem = if !local || usable {
+    let problem = if copy == LocalCopy::NotExpected || usable {
         LocalProblem::None
     } else if ctx.store.has(&artifact.sha256) {
         LocalProblem::Corrupt
@@ -612,7 +634,7 @@ async fn tag_conflict_incident(
     existing: &str,
 ) -> Result<String, RepairError> {
     let mut ledger = ctx.ledger.lock().await;
-    let incidents = ledger.incidents(IncidentFilter {
+    let incidents = ledger.incidents(&IncidentFilter {
         state: None,
         kind: Some(IncidentKind::TagConflict),
         artifact_key: Some(artifact.key()),

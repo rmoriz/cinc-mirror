@@ -199,6 +199,19 @@ pub trait Target: Send + Sync {
     async fn verify(&self, artifact: &Artifact) -> Result<(), TargetError>;
 }
 
+/// Whether a publication may replace bytes that are already published.
+///
+/// An ordinary [`Target::put`] must not move a reference away from the bytes
+/// it holds; only an acknowledged republish may. The two-variant enum keeps
+/// that decision readable at every call site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Replace {
+    /// Overwrite what is published; a human acknowledged the replacement.
+    Allow,
+    /// Report [`TargetError::TagConflict`] instead of overwriting.
+    Forbid,
+}
+
 /// The enabled targets of one configuration, in configuration order.
 pub struct TargetSet {
     targets: Vec<Arc<dyn Target>>,

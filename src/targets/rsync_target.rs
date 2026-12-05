@@ -21,7 +21,7 @@
 //! ```
 //!
 //! The metadata document is per package, exactly as upstream publishes its
-//! `*.metadata.json` files: one platform_version directory holds several
+//! `*.metadata.json` files: one `platform_version` directory holds several
 //! architectures and builds, so a shared `metadata.json` would be overwritten
 //! by every publication of the directory. A superseded artifact's companion
 //! keeps the suffix (`<basename>.superseded-<sha12>.metadata.json`), so
@@ -62,7 +62,7 @@ use crate::artifact::Artifact;
 use crate::config::{TargetAuth, TargetConfig};
 use crate::fsutil::expand_tilde;
 
-use super::{PutOutcome, Target, TargetError};
+use super::{PutOutcome, Replace, Target, TargetError};
 
 /// Sidecar suffix appended to the package basename.
 const SIDECAR_SUFFIX: &str = ".sha256";
@@ -76,6 +76,19 @@ const METADATA_NAME: &str = "metadata.json";
 
 /// Suffix of the metadata document a package carries, mirroring upstream.
 const METADATA_SUFFIX: &str = ".metadata.json";
+
+/// Whether rsync may skip a file because size and mtime match.
+///
+/// The quick check is what keeps an ordinary run from rewriting files that are
+/// already right; an acknowledged republish has to bypass it, because the new
+/// sidecar or metadata can have the same length and mtime as the old one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Times {
+    /// Let rsync skip files whose size and mtime match (the ordinary put).
+    Respect,
+    /// Force the transfer past rsync's quick check.
+    Ignore,
+}
 
 /// Where a rsync target lives.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,7 +271,7 @@ impl RsyncTarget {
     pub fn rsync_args(&self, artifact: &Artifact) -> Vec<String> {
         self.upload_args(
             Path::new(&artifact.basename),
-            &self.reference_relpath(artifact),
+            &Self::reference_relpath(artifact),
         )
     }
 
@@ -266,7 +279,7 @@ impl RsyncTarget {
     ///
     /// A superseded artifact uses the suffixed name so the canonical path can
     /// keep serving the bytes it already has.
-    fn reference_relpath(&self, artifact: &Artifact) -> String {
+    fn reference_relpath(artifact: &Artifact) -> String {
         if artifact.superseded {
             artifact.rsync_superseded_relpath()
         } else {
@@ -280,17 +293,17 @@ impl RsyncTarget {
     /// companion next to their package file, exactly like upstream's
     /// `*.metadata.json`: one directory holds several packages, so a shared
     /// document would be overwritten by every publication.
-    fn metadata_relpath(&self, artifact: &Artifact) -> String {
-        format!("{}{METADATA_SUFFIX}", self.reference_relpath(artifact))
+    fn metadata_relpath(artifact: &Artifact) -> String {
+        format!("{}{METADATA_SUFFIX}", Self::reference_relpath(artifact))
     }
 
     /// The metadata companion of the canonical package.
-    fn canonical_metadata_relpath(&self, artifact: &Artifact) -> String {
+    fn canonical_metadata_relpath(artifact: &Artifact) -> String {
         format!("{}{METADATA_SUFFIX}", artifact.rsync_relpath())
     }
 
     /// The metadata companion of a superseded package.
-    fn superseded_metadata_relpath(&self, artifact: &Artifact) -> String {
+    fn superseded_metadata_relpath(artifact: &Artifact) -> String {
         format!("{}{METADATA_SUFFIX}", artifact.rsync_superseded_relpath())
     }
 
@@ -337,12 +350,12 @@ impl RsyncTarget {
     }
 
     fn upload_args(&self, source: &Path, relative: &str) -> Vec<String> {
-        self.upload_args_with(source, relative, false)
+        self.upload_args_with(source, relative, Times::Respect)
     }
 
-    fn upload_args_with(&self, source: &Path, relative: &str, ignore_times: bool) -> Vec<String> {
+    fn upload_args_with(&self, source: &Path, relative: &str, times: Times) -> Vec<String> {
         let mut args = vec!["-a".to_string(), "--partial-dir=.rsync-partial".to_string()];
-        if ignore_times {
+        if times == Times::Ignore {
             // An acknowledged republish must overwrite a canonical file even
             // when the new sidecar or metadata happens to have the same length
             // and mtime as the old one. Ordinary puts never force past rsync's
@@ -420,7 +433,7 @@ impl RsyncTarget {
 
     /// The `-e` value for the SSH transport.
     fn ssh_rsh(&self) -> String {
-        self.ssh_rsh_with(
+        Self::ssh_rsh_with(
             self.ssh_port(),
             self.identity_file
                 .as_ref()
@@ -429,7 +442,7 @@ impl RsyncTarget {
         )
     }
 
-    fn ssh_rsh_with(&self, port: Option<u16>, identity: Option<&str>) -> String {
+    fn ssh_rsh_with(port: Option<u16>, identity: Option<&str>) -> String {
         let mut parts = vec!["ssh".to_string()];
         if let Some(port) = port {
             parts.push("-p".to_string());
@@ -583,15 +596,15 @@ impl RsyncTarget {
         &self,
         source: &Path,
         relative: &str,
-        ignore_times: bool,
+        times: Times,
     ) -> Result<(), TargetError> {
-        let args = self.upload_args_with(source, relative, ignore_times);
+        let args = self.upload_args_with(source, relative, times);
         let output = self.rsync(&args).await?;
         ensure_success(&command_display("rsync", &args), output).map(|_| ())
     }
 
     async fn read_sidecar(&self, artifact: &Artifact) -> Result<Option<Sidecar>, TargetError> {
-        let relative = format!("{}{SIDECAR_SUFFIX}", self.reference_relpath(artifact));
+        let relative = format!("{}{SIDECAR_SUFFIX}", Self::reference_relpath(artifact));
         let bytes = match &self.address {
             RsyncAddress::Local { .. } => {
                 let path = self
@@ -611,7 +624,7 @@ impl RsyncTarget {
                 } else if is_missing(&output) {
                     None
                 } else {
-                    return Err(command_error("ssh cat", output));
+                    return Err(command_error("ssh cat", &output));
                 }
             }
             RsyncAddress::Daemon { .. } => {
@@ -628,7 +641,7 @@ impl RsyncTarget {
                     if is_missing(&output) {
                         return Ok(None);
                     }
-                    return Err(command_error(&command_display("rsync", &args), output));
+                    return Err(command_error(&command_display("rsync", &args), &output));
                 }
                 let name = relative.rsplit('/').next().unwrap_or(&relative).to_string();
                 let path = temp.path().join(&name);
@@ -666,7 +679,7 @@ impl RsyncTarget {
                 } else if output.status.code() == Some(1) {
                     Ok(false)
                 } else {
-                    Err(command_error("ssh test -f", output))
+                    Err(command_error("ssh test -f", &output))
                 }
             }
             RsyncAddress::Daemon { .. } => {
@@ -681,7 +694,7 @@ impl RsyncTarget {
                 } else if is_missing(&output) {
                     Ok(false)
                 } else {
-                    Err(command_error(&command_display("rsync", &args), output))
+                    Err(command_error(&command_display("rsync", &args), &output))
                 }
             }
         }
@@ -689,17 +702,18 @@ impl RsyncTarget {
 
     /// Write the package, metadata and sidecar.
     ///
-    /// `allow_replace` is the acknowledged-republish switch: with it a sidecar
-    /// that names different bytes is overwritten. Ordinary [`Target::put`]
-    /// passes `false`, so a conflict is reported before any byte is transferred.
+    /// `replace` is the acknowledged-republish switch: with it a sidecar that
+    /// names different bytes is overwritten. Ordinary [`Target::put`] passes
+    /// [`Replace::Forbid`], so a conflict is reported before any byte is
+    /// transferred.
     async fn publish(
         &self,
         artifact: &Artifact,
         package: &Path,
-        allow_replace: bool,
+        replace: Replace,
     ) -> Result<PutOutcome, TargetError> {
-        let relpath = self.reference_relpath(artifact);
-        let metadata_relpath = self.metadata_relpath(artifact);
+        let relpath = Self::reference_relpath(artifact);
+        let metadata_relpath = Self::metadata_relpath(artifact);
 
         // A sidecar alone is not a publication. If the package or the metadata
         // companion is gone, fall through to a normal upload so a repair pass
@@ -712,7 +726,7 @@ impl RsyncTarget {
                     return Ok(self.outcome(artifact));
                 }
                 sidecar_matches = true;
-            } else if !allow_replace {
+            } else if replace == Replace::Forbid {
                 return Err(TargetError::TagConflict {
                     tag: relpath,
                     existing,
@@ -729,15 +743,18 @@ impl RsyncTarget {
         let directory = directory_of(&relpath);
         self.prepare_directory(&directory).await?;
 
-        self.upload_file_with(package, &relpath, allow_replace)
-            .await?;
+        let times = match replace {
+            Replace::Allow => Times::Ignore,
+            Replace::Forbid => Times::Respect,
+        };
+        self.upload_file_with(package, &relpath, times).await?;
 
         let metadata_dir = TempDir::create()?;
         let metadata = metadata_dir.path().join(METADATA_NAME);
         fs::write(&metadata, artifact.metadata_json.as_bytes())
             .await
             .map_err(|source| io_error(metadata.clone(), source))?;
-        self.upload_file_with(&metadata, &metadata_relpath, allow_replace)
+        self.upload_file_with(&metadata, &metadata_relpath, times)
             .await?;
 
         // Sidecar last: its presence is the commit marker for the pair above.
@@ -748,12 +765,8 @@ impl RsyncTarget {
             fs::write(&sidecar, format!("{}  {size}\n", artifact.sha256))
                 .await
                 .map_err(|source| io_error(sidecar.clone(), source))?;
-            self.upload_file_with(
-                &sidecar,
-                &format!("{relpath}{SIDECAR_SUFFIX}"),
-                allow_replace,
-            )
-            .await?;
+            self.upload_file_with(&sidecar, &format!("{relpath}{SIDECAR_SUFFIX}"), times)
+                .await?;
         }
 
         Ok(self.outcome(artifact))
@@ -761,7 +774,7 @@ impl RsyncTarget {
 
     fn outcome(&self, artifact: &Artifact) -> PutOutcome {
         PutOutcome {
-            remote_ref: self.destination_spec(&self.reference_relpath(artifact)),
+            remote_ref: self.destination_spec(&Self::reference_relpath(artifact)),
             remote_digest: artifact.sha256.clone(),
         }
     }
@@ -802,7 +815,7 @@ impl Target for RsyncTarget {
     }
 
     async fn put(&self, artifact: &Artifact, package: &Path) -> Result<PutOutcome, TargetError> {
-        self.publish(artifact, package, false).await
+        self.publish(artifact, package, Replace::Forbid).await
     }
 
     async fn republish(
@@ -814,7 +827,7 @@ impl Target for RsyncTarget {
         // even if the caller still carries the superseded flag from detection.
         let mut canonical = artifact.clone();
         canonical.superseded = false;
-        self.publish(&canonical, package, true).await
+        self.publish(&canonical, package, Replace::Allow).await
     }
 
     async fn preserve_superseded(&self, artifact: &Artifact) -> Result<(), TargetError> {
@@ -824,14 +837,14 @@ impl Target for RsyncTarget {
         )
         .await?;
         self.copy_path(
-            &self.canonical_metadata_relpath(artifact),
-            &self.superseded_metadata_relpath(artifact),
+            &Self::canonical_metadata_relpath(artifact),
+            &Self::superseded_metadata_relpath(artifact),
         )
         .await
     }
 
     async fn verify(&self, artifact: &Artifact) -> Result<(), TargetError> {
-        let relpath = self.reference_relpath(artifact);
+        let relpath = Self::reference_relpath(artifact);
         let Some(sidecar) = self.read_sidecar(artifact).await? else {
             return Err(TargetError::NotPublished { tag: relpath });
         };
@@ -845,7 +858,7 @@ impl Target for RsyncTarget {
         if !self.file_exists(&relpath).await? {
             return Err(TargetError::NotPublished { tag: relpath });
         }
-        let metadata_relpath = self.metadata_relpath(artifact);
+        let metadata_relpath = Self::metadata_relpath(artifact);
         if !self.file_exists(&metadata_relpath).await? {
             return Err(TargetError::NotPublished {
                 tag: metadata_relpath,
@@ -898,8 +911,7 @@ impl TempDir {
     fn create() -> Result<Self, TargetError> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_nanos())
-            .unwrap_or(0);
+            .map_or(0, |elapsed| elapsed.as_nanos());
         for _ in 0..16 {
             let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
@@ -908,7 +920,7 @@ impl TempDir {
             ));
             match std::fs::create_dir(&path) {
                 Ok(()) => return Ok(Self { path }),
-                Err(source) if source.kind() == ErrorKind::AlreadyExists => continue,
+                Err(source) if source.kind() == ErrorKind::AlreadyExists => {}
                 Err(source) => return Err(io_error(path, source)),
             }
         }
@@ -1048,11 +1060,11 @@ fn ensure_success(command: &str, output: Output) -> Result<Output, TargetError> 
     if output.status.success() {
         Ok(output)
     } else {
-        Err(command_error(command, output))
+        Err(command_error(command, &output))
     }
 }
 
-fn command_error(command: &str, output: Output) -> TargetError {
+fn command_error(command: &str, output: &Output) -> TargetError {
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     TargetError::Command {
         command: command.to_string(),

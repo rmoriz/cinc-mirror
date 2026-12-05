@@ -58,11 +58,11 @@ impl LedgerStore {
     /// remote, so tests and CI can point the store at a local bare repository.
     /// A leading `~` in `workdir` is expanded like the state directory itself.
     #[must_use]
-    pub fn new(workdir: PathBuf, remote_url: String, branch: String) -> Self {
+    pub fn new(workdir: &Path, remote_url: &str, branch: &str) -> Self {
         Self {
-            workdir: fsutil::expand_tilde(&workdir),
-            remote: remote_url,
-            branch,
+            workdir: fsutil::expand_tilde(workdir),
+            remote: remote_url.to_string(),
+            branch: branch.to_string(),
         }
     }
 

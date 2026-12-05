@@ -7,7 +7,7 @@
 
 mod common;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -153,9 +153,11 @@ fn upstream_pages(artifact: &Artifact) -> HashMap<String, String> {
 
 /// An Apache-style directory listing.
 fn listing(names: &[String]) -> String {
+    use std::fmt::Write as _;
+
     let mut body = String::from("<html><body>");
     for name in names {
-        body.push_str(&format!(r#"<a href="{name}">{name}</a>"#));
+        write!(body, r#"<a href="{name}">{name}</a>"#).expect("writing into a String cannot fail");
     }
     body.push_str("</body></html>");
     body
@@ -207,7 +209,7 @@ fn scope() -> ResolvedScope {
             versions: Vec::new(),
             cli_versions: Vec::new(),
             platforms: cinc_mirror::config::Selection::All,
-            platform_versions: Default::default(),
+            platform_versions: BTreeMap::default(),
             cli_platform_versions: Vec::new(),
             arches: cinc_mirror::config::Selection::All,
             all_versions: false,
@@ -363,7 +365,7 @@ async fn incidents(ctx: &Ctx, kind: IncidentKind) -> Vec<Incident> {
     ctx.ledger
         .lock()
         .await
-        .incidents(IncidentFilter {
+        .incidents(&IncidentFilter {
             kind: Some(kind),
             ..IncidentFilter::default()
         })
@@ -574,14 +576,10 @@ async fn missing_tag_is_not_an_error() {
             .is_empty(),
         "a missing tag records no artifact row"
     );
-    assert!(fixture
-        .ctx
-        .ledger
-        .lock()
-        .await
-        .publications(OCI)
-        .unwrap()
-        .is_empty());
+    assert_eq!(
+        fixture.ctx.ledger.lock().await.publications(OCI).unwrap(),
+        Vec::<cinc_mirror::Publication>::new()
+    );
     assert_eq!(fixture.mock.manifest_put_count(), 0);
 }
 
@@ -677,10 +675,12 @@ async fn a_crawl_collision_leaves_the_latecomer_for_the_next_mirror_run() {
     let rows = ledger.artifacts().expect("artifacts");
     assert_eq!(rows.len(), 1, "an unresolvable artifact gets no row");
     assert_eq!(rows[0].artifact.key(), first.key());
-    assert!(ledger
-        .publications_for(&conflicting.key())
-        .expect("publications")
-        .is_empty());
+    assert_eq!(
+        ledger
+            .publications_for(&conflicting.key())
+            .expect("publications"),
+        Vec::<cinc_mirror::Publication>::new()
+    );
 }
 
 #[tokio::test]
@@ -730,14 +730,10 @@ async fn rsync_targets_are_ignored() {
         },
         "only the OCI target is resolved"
     );
-    assert!(fixture
-        .ctx
-        .ledger
-        .lock()
-        .await
-        .publications(RSYNC)
-        .unwrap()
-        .is_empty());
+    assert_eq!(
+        fixture.ctx.ledger.lock().await.publications(RSYNC).unwrap(),
+        Vec::<cinc_mirror::Publication>::new()
+    );
     let events = event_list(&fixture.ctx).await;
     assert_eq!(
         events.len(),

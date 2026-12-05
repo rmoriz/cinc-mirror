@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::hash::BuildHasher;
 use std::path::Path;
 
 use serde::Serialize;
@@ -157,65 +158,27 @@ impl Plan {
 /// Returns [`PlanError::Crawl`] when the crawl fails,
 /// [`PlanError::Sizes`] when a directory listing needed for sizes fails, and
 /// [`PlanError::Bandwidth`] when `max_bandwidth` cannot be parsed.
-pub async fn build(
+pub async fn build<SH: BuildHasher, MH: BuildHasher>(
     source: &Source,
     config: &Config,
     scope: &ResolvedScope,
-    satisfied: &HashSet<String>,
-    overrides: &HashMap<String, String>,
+    satisfied: &HashSet<String, SH>,
+    overrides: &HashMap<String, String, MH>,
 ) -> Result<Plan, PlanError> {
-    let mut candidates: BTreeMap<String, Artifact> = BTreeMap::new();
-    let mut collisions: Vec<TagCollision> = Vec::new();
-    let mut skipped = 0;
-    for policy in &scope.policies {
-        let outcome = crawl(source, policy, overrides).await?;
-        skipped += outcome.skipped;
-        for artifact in outcome.artifacts {
-            candidates.entry(artifact.key()).or_insert(artifact);
-        }
-        collisions.extend(outcome.collisions);
-    }
-    // The same version number on two channels can produce one descriptive tag
-    // with different bytes; qualify the later candidate and report the pair like
-    // a crawl collision. Both stay in the plan. Tags the ledger already
-    // qualified are reused, so the plan names the reference the run will use.
-    for collision in collect_tag_collisions(candidates.values_mut(), overrides) {
-        collisions.push(collision);
-    }
-    let collisions = dedup_collisions(collisions);
-
-    let mut directories: BTreeMap<String, Vec<&Artifact>> = BTreeMap::new();
-    for artifact in candidates.values() {
-        directories
-            .entry(directory_of(artifact))
-            .or_default()
-            .push(artifact);
-    }
-
-    let mut size_by_key: HashMap<String, u64> = HashMap::new();
-    for (directory, artifacts) in &directories {
-        let sizes = source
-            .sizes(directory)
-            .await
-            .map_err(|source| PlanError::Sizes {
-                dir: directory.clone(),
-                source,
-            })?;
-        for artifact in artifacts {
-            size_by_key.insert(
-                artifact.key(),
-                sizes.get(&artifact.basename).copied().unwrap_or(0),
-            );
-        }
-    }
+    let crawled = crawl_scope(source, scope, overrides).await?;
+    let sizes = resolve_sizes(source, &crawled.candidates).await?;
 
     let mut plan = Plan {
         artifacts: 0,
         total_bytes: 0,
         satisfied_bytes: 0,
-        collisions: collisions.len(),
-        collision_details: collisions.iter().map(CollisionDetail::new).collect(),
-        skipped,
+        collisions: crawled.collisions.len(),
+        collision_details: crawled
+            .collisions
+            .iter()
+            .map(CollisionDetail::new)
+            .collect(),
+        skipped: crawled.skipped,
         by_project: BTreeMap::new(),
         by_platform: BTreeMap::new(),
         by_arch: BTreeMap::new(),
@@ -231,26 +194,7 @@ pub async fn build(
         projected_seconds: None,
     };
 
-    for artifact in candidates.values() {
-        let size = size_by_key.get(&artifact.key()).copied().unwrap_or(0);
-        let is_satisfied = satisfied.contains(&artifact.key());
-
-        plan.artifacts += 1;
-        plan.total_bytes = plan.total_bytes.saturating_add(size);
-        if is_satisfied {
-            plan.satisfied_bytes = plan.satisfied_bytes.saturating_add(size);
-        }
-
-        add(&mut plan.by_project, &artifact.project, size, is_satisfied);
-        add(
-            &mut plan.by_platform,
-            &artifact.platform,
-            size,
-            is_satisfied,
-        );
-        add(&mut plan.by_arch, &artifact.arch, size, is_satisfied);
-        plan.largest.push((artifact.key(), size));
-    }
+    accumulate(&mut plan, &crawled.candidates, &sizes, satisfied);
 
     for target in config.targets.iter().filter(|target| target.enabled) {
         plan.by_target.insert(
@@ -286,6 +230,109 @@ pub async fn build(
     Ok(plan)
 }
 
+/// What the crawl handed to [`build`].
+struct Crawled {
+    /// One candidate per canonical key, in key order.
+    candidates: BTreeMap<String, Artifact>,
+    /// Every tag collision, deduplicated.
+    collisions: Vec<TagCollision>,
+    /// Metadata documents the crawl could not represent.
+    skipped: usize,
+}
+
+/// Crawl every policy into one candidate map and collect the tag collisions.
+async fn crawl_scope<MH: BuildHasher>(
+    source: &Source,
+    scope: &ResolvedScope,
+    overrides: &HashMap<String, String, MH>,
+) -> Result<Crawled, PlanError> {
+    let mut candidates: BTreeMap<String, Artifact> = BTreeMap::new();
+    let mut collisions: Vec<TagCollision> = Vec::new();
+    let mut skipped = 0;
+    for policy in &scope.policies {
+        let outcome = crawl(source, policy, overrides).await?;
+        skipped += outcome.skipped;
+        for artifact in outcome.artifacts {
+            candidates.entry(artifact.key()).or_insert(artifact);
+        }
+        collisions.extend(outcome.collisions);
+    }
+    // The same version number on two channels can produce one descriptive tag
+    // with different bytes; qualify the later candidate and report the pair like
+    // a crawl collision. Both stay in the plan. Tags the ledger already
+    // qualified are reused, so the plan names the reference the run will use.
+    for collision in collect_tag_collisions(candidates.values_mut(), overrides) {
+        collisions.push(collision);
+    }
+    Ok(Crawled {
+        candidates,
+        collisions: dedup_collisions(collisions),
+        skipped,
+    })
+}
+
+/// Resolve the size of every candidate from its directory listing.
+///
+/// A size the listing does not answer counts as zero bytes: sizes are advisory.
+async fn resolve_sizes(
+    source: &Source,
+    candidates: &BTreeMap<String, Artifact>,
+) -> Result<HashMap<String, u64>, PlanError> {
+    let mut directories: BTreeMap<String, Vec<&Artifact>> = BTreeMap::new();
+    for artifact in candidates.values() {
+        directories
+            .entry(directory_of(artifact))
+            .or_default()
+            .push(artifact);
+    }
+
+    let mut size_by_key: HashMap<String, u64> = HashMap::new();
+    for (directory, artifacts) in &directories {
+        let sizes = source
+            .sizes(directory)
+            .await
+            .map_err(|source| PlanError::Sizes {
+                dir: directory.clone(),
+                source,
+            })?;
+        for artifact in artifacts {
+            size_by_key.insert(
+                artifact.key(),
+                sizes.get(&artifact.basename).copied().unwrap_or(0),
+            );
+        }
+    }
+    Ok(size_by_key)
+}
+
+/// Fold every candidate into the plan's totals and the largest list.
+fn accumulate<SH: BuildHasher>(
+    plan: &mut Plan,
+    candidates: &BTreeMap<String, Artifact>,
+    sizes: &HashMap<String, u64>,
+    satisfied: &HashSet<String, SH>,
+) {
+    for artifact in candidates.values() {
+        let size = sizes.get(&artifact.key()).copied().unwrap_or(0);
+        let hit = if satisfied.contains(&artifact.key()) {
+            Hit::Satisfied
+        } else {
+            Hit::Missing
+        };
+
+        plan.artifacts += 1;
+        plan.total_bytes = plan.total_bytes.saturating_add(size);
+        if hit.is_satisfied() {
+            plan.satisfied_bytes = plan.satisfied_bytes.saturating_add(size);
+        }
+
+        add(&mut plan.by_project, &artifact.project, size, hit);
+        add(&mut plan.by_platform, &artifact.platform, size, hit);
+        add(&mut plan.by_arch, &artifact.arch, size, hit);
+        plan.largest.push((artifact.key(), size));
+    }
+}
+
 /// `channel/project/version/platform/platform_version`.
 fn directory_of(artifact: &Artifact) -> String {
     format!(
@@ -298,11 +345,26 @@ fn directory_of(artifact: &Artifact) -> String {
     )
 }
 
-fn add(groups: &mut BTreeMap<String, GroupTotals>, key: &str, size: u64, satisfied: bool) {
+/// Whether an artifact's bytes are already published everywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hit {
+    /// Already satisfied; the bytes are not downloaded again.
+    Satisfied,
+    /// Still to download.
+    Missing,
+}
+
+impl Hit {
+    fn is_satisfied(self) -> bool {
+        matches!(self, Self::Satisfied)
+    }
+}
+
+fn add(groups: &mut BTreeMap<String, GroupTotals>, key: &str, size: u64, hit: Hit) {
     let totals = groups.entry(key.to_string()).or_default();
     totals.artifacts += 1;
     totals.bytes = totals.bytes.saturating_add(size);
-    if satisfied {
+    if hit.is_satisfied() {
         totals.satisfied_bytes = totals.satisfied_bytes.saturating_add(size);
     }
 }
@@ -347,6 +409,10 @@ fn policy_json(policy: &ResolvedPolicy) -> Value {
 /// Returns a reason when the value is empty, not a number, negative, has an
 /// unknown unit or is too large for `u64`.
 pub fn parse_bandwidth(raw: &str) -> Result<Option<u64>, &'static str> {
+    // `u64::MAX` rounded up to the nearest `f64`, which is 2^64 and therefore
+    // exactly representable; a rate above it cannot be a byte count.
+    const CEILING: f64 = 18_446_744_073_709_551_616.0;
+
     let value = raw.trim();
     if value.is_empty() {
         return Err("expected a rate such as `40MiB/s` or `0` for unlimited");
@@ -367,24 +433,32 @@ pub fn parse_bandwidth(raw: &str) -> Result<Option<u64>, &'static str> {
         return Err("the rate must be a finite, non-negative number");
     }
 
-    let multiplier: u64 = match unit.trim().to_ascii_lowercase().as_str() {
-        "" | "b" => 1,
-        "k" | "kb" => 1_000,
-        "kib" => 1_024,
-        "m" | "mb" => 1_000_000,
-        "mib" => 1_048_576,
-        "g" | "gb" => 1_000_000_000,
-        "gib" => 1_073_741_824,
-        "t" | "tb" => 1_000_000_000_000,
-        "tib" => 1_099_511_627_776,
+    let multiplier: f64 = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1.0,
+        "k" | "kb" => 1_000.0,
+        "kib" => 1_024.0,
+        "m" | "mb" => 1_000_000.0,
+        "mib" => 1_048_576.0,
+        "g" | "gb" => 1_000_000_000.0,
+        "gib" => 1_073_741_824.0,
+        "t" | "tb" => 1_000_000_000_000.0,
+        "tib" => 1_099_511_627_776.0,
         _ => return Err("expected B, KiB, MiB, GiB or TiB (decimal KB/MB/GB/TB also accepted)"),
     };
 
-    let bytes = amount * multiplier as f64;
-    if !bytes.is_finite() || bytes > u64::MAX as f64 {
+    let bytes = amount * multiplier;
+    if !bytes.is_finite() || bytes > CEILING {
         return Err("the rate is too large");
     }
 
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "`amount` is non-negative and `bytes` was just checked finite and at most \
+                  2^64, so `round` yields an integral value in range; only the exact 2^64 \
+                  boundary saturates, which is the rate the ceiling check lets through"
+    )]
     let bytes = bytes.round() as u64;
     if bytes == 0 {
         Ok(None)

@@ -685,73 +685,150 @@ async fn prune_target(
     };
 
     let (index, protection) = protection_and_index(ctx, target, pass.wanted).await;
-    let empty_wanted = Wanted::default();
-    let empty_protection = Protection::default();
 
     // The cutoff sits immediately before the first listing of this target, so
     // a reference created while the crawl ran is not old enough to delete.
     let cutoff = Utc::now();
 
     // Orphans first: a package no policy names is emptied completely.
-    let mut listed: Vec<ListedProject> = Vec::new();
-    if let Backend::Packages {
+    let Some(mut listed) = orphan_projects(pass, target, backend, report).await else {
+        return;
+    };
+    let Some(configured) = configured_projects(pass, target, backend, report).await else {
+        return;
+    };
+    listed.extend(configured);
+
+    let mut sweep = Sweep {
+        name: target.name.as_str(),
+        places: Places {
+            registry,
+            namespace: namespace.to_string(),
+        },
+        index: &index,
+        slots: Vec::new(),
+        clients: BTreeMap::new(),
+        budget: pass.budget,
+        abandoned: false,
+        probed: false,
+        concurrency,
+    };
+    sweep.queue(&listed, pass, &protection, cutoff, backend);
+
+    while sweep.budget > 0 && !sweep.abandoned {
+        let window = sweep.window();
+        if window.is_empty() {
+            break;
+        }
+        if pass.dry_run {
+            if !sweep.dry_round(window, backend, target, report).await {
+                break;
+            }
+        } else {
+            sweep
+                .delete_round(ctx, pass, target, backend, window, report)
+                .await;
+        }
+    }
+
+    // Everything still queued was either stopped by the budget or belongs to
+    // a dead project; both wait for the next run.
+    sweep.defer_rest(report);
+
+    if !pass.dry_run && report.targets_skipped.contains(&target.name) {
+        warn!(
+            target = target.name.as_str(),
+            "the target is reported as skipped; see the warnings above"
+        );
+    }
+}
+
+/// List the packages of projects no policy names, so they can be emptied.
+///
+/// `None` means the target has to be abandoned: its packages could not be
+/// listed or the client cannot be built.
+async fn orphan_projects(
+    pass: &Pass<'_>,
+    target: &TargetConfig,
+    backend: &Backend,
+    report: &mut PruneReport,
+) -> Option<Vec<ListedProject>> {
+    let Backend::Packages {
         api_base,
         owner,
         repository,
         token,
     } = backend
-    {
-        if pass.sweep_orphans {
-            match PackagesClient::new(api_base, owner, repository, token.clone()) {
-                Ok(client) => match client.packages().await {
-                    Ok(packages) => {
-                        let prefix = format!("{repository}/");
-                        for package in packages {
-                            let Some(project) = package.strip_prefix(&prefix) else {
-                                continue;
-                            };
-                            if pass.configured.contains(project) {
-                                continue;
-                            }
-                            warn!(
-                                target = target.name.as_str(),
-                                project, "package belongs to no configured project; emptying it"
-                            );
-                            match list_references(backend, target, project).await {
-                                Ok((references, client)) => listed.push(ListedProject {
-                                    project: project.to_string(),
-                                    references,
-                                    empty: true,
-                                    client,
-                                }),
-                                Err(failure) => {
-                                    if note_list_failure(target, failure, project, report) {
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(failure) => {
-                        let failure = list_failure(failure);
-                        if note_list_failure(target, failure, target.name.as_str(), report) {
-                            return;
-                        }
-                    }
-                },
-                Err(error) => {
-                    warn!(
-                        target = target.name.as_str(),
-                        error = %redact_secrets(&error.to_string()),
-                        "cannot build the packages client; skipping the target"
-                    );
-                    note_skip(target, report);
-                    return;
+    else {
+        return Some(Vec::new());
+    };
+    if !pass.sweep_orphans {
+        return Some(Vec::new());
+    }
+
+    let client = match PackagesClient::new(api_base, owner, repository, token) {
+        Ok(client) => client,
+        Err(error) => {
+            warn!(
+                target = target.name.as_str(),
+                error = %redact_secrets(&error.to_string()),
+                "cannot build the packages client; skipping the target"
+            );
+            note_skip(target, report);
+            return None;
+        }
+    };
+    let packages = match client.packages().await {
+        Ok(packages) => packages,
+        Err(failure) => {
+            let failure = list_failure(failure);
+            if note_list_failure(target, failure, target.name.as_str(), report) {
+                return None;
+            }
+            return Some(Vec::new());
+        }
+    };
+
+    let mut listed = Vec::new();
+    let prefix = format!("{repository}/");
+    for package in packages {
+        let Some(project) = package.strip_prefix(&prefix) else {
+            continue;
+        };
+        if pass.configured.contains(project) {
+            continue;
+        }
+        warn!(
+            target = target.name.as_str(),
+            project, "package belongs to no configured project; emptying it"
+        );
+        match list_references(backend, target, project).await {
+            Ok((references, client)) => listed.push(ListedProject {
+                project: project.to_string(),
+                references,
+                empty: true,
+                client,
+            }),
+            Err(failure) => {
+                if note_list_failure(target, failure, project, report) {
+                    return None;
                 }
             }
         }
     }
+    Some(listed)
+}
 
+/// List the references of every project the policies still name.
+///
+/// `None` means a listing failed in a way that abandons the target.
+async fn configured_projects(
+    pass: &Pass<'_>,
+    target: &TargetConfig,
+    backend: &Backend,
+    report: &mut PruneReport,
+) -> Option<Vec<ListedProject>> {
+    let mut listed = Vec::new();
     let mut seen_projects: BTreeSet<&str> = BTreeSet::new();
     for project in pass.projects.iter().copied() {
         if pass.hold_back.contains(project) || !seen_projects.insert(project) {
@@ -773,75 +850,126 @@ async fn prune_target(
             }),
             Err(failure) => {
                 if note_list_failure(target, failure, project, report) {
-                    return;
+                    return None;
                 }
             }
         }
     }
+    Some(listed)
+}
 
-    // Plan every project with the whole budget; the rounds below hand it out
-    // one reference per project at a time, so no project can drain the target
-    // and a denial costs at most the requests already in flight. The budget is
-    // therefore always `usize::MAX` here and `Planned::deferred` stays `0`; the
-    // rounds count what they leave behind instead.
-    struct Slot {
-        project: String,
-        references: VecDeque<RemoteReference>,
-        dead: bool,
+/// One project's delete candidates for the rounds.
+struct Slot {
+    project: String,
+    references: VecDeque<RemoteReference>,
+    dead: bool,
+}
+
+/// How one target spells the package a reference belongs to.
+struct Places {
+    registry: String,
+    namespace: String,
+}
+
+impl Places {
+    /// `<registry>/<namespace>/<project>`, as the report and the ledger write it.
+    fn of(&self, project: &str) -> String {
+        format!("{}/{}/{}", self.registry, self.namespace, project)
     }
-    let mut slots: Vec<Slot> = Vec::new();
-    let mut held_back = 0;
-    for project in &listed {
-        let (wanted, protection) = if project.empty {
-            (&empty_wanted, &empty_protection)
-        } else {
-            (pass.wanted, &protection)
-        };
-        let planned = plan(wanted, protection, &project.references, cutoff, usize::MAX);
-        held_back += planned.kept_unresolved;
-        slots.push(Slot {
-            project: project.project.clone(),
-            dead: planned.delete.is_empty(),
-            references: planned.delete.into(),
-        });
-    }
-    if held_back > 0 {
-        warn!(
-            target = target.name.as_str(),
-            "{held_back} held back: their digest could not be resolved; they are retried next run"
-        );
-    }
-    if let Backend::Packages { .. } = backend {
-        let mut seen: BTreeSet<u64> = BTreeSet::new();
-        for slot in &mut slots {
-            slot.references
-                .retain(|reference| match reference.version_id {
-                    Some(id) => seen.insert(id),
-                    None => true,
-                });
-            slot.dead = slot.references.is_empty();
+}
+
+/// The delete rounds over one target.
+///
+/// Every project's candidates are queued with the whole budget; the rounds hand
+/// it out one reference per project at a time, so no project can drain the
+/// target and a denial costs at most the requests already in flight. The budget
+/// is therefore always `usize::MAX` when a project is planned and
+/// `Planned::deferred` stays `0`; the rounds count what they leave behind
+/// instead.
+struct Sweep<'a> {
+    /// The target name, for warnings.
+    name: &'a str,
+    /// Package spelling of the target.
+    places: Places,
+    /// Stored reference to artifact key, for attributing a deletion.
+    index: &'a BTreeMap<String, String>,
+    /// Delete candidates per project, oldest first.
+    slots: Vec<Slot>,
+    /// The packages client each project's deletes go through.
+    clients: BTreeMap<&'a str, &'a PackagesClient>,
+    /// References that may still be deleted.
+    budget: usize,
+    /// Set once the endpoint stopped taking deletes.
+    abandoned: bool,
+    /// Set once a dry run performed its one real delete.
+    probed: bool,
+    /// Upload concurrency the target allows.
+    concurrency: usize,
+}
+
+impl<'a> Sweep<'a> {
+    /// Queue every listed project and record the client its deletes go through.
+    fn queue(
+        &mut self,
+        listed: &'a [ListedProject],
+        pass: &Pass<'_>,
+        protection: &Protection,
+        cutoff: DateTime<Utc>,
+        backend: &Backend,
+    ) {
+        let empty_wanted = Wanted::default();
+        let empty_protection = Protection::default();
+        let mut held_back = 0;
+        for project in listed {
+            let (wanted, protection) = if project.empty {
+                (&empty_wanted, &empty_protection)
+            } else {
+                (pass.wanted, protection)
+            };
+            let planned = plan(wanted, protection, &project.references, cutoff, usize::MAX);
+            held_back += planned.kept_unresolved;
+            self.slots.push(Slot {
+                project: project.project.clone(),
+                dead: planned.delete.is_empty(),
+                references: planned.delete.into(),
+            });
         }
-    }
-    let clients: BTreeMap<&str, &PackagesClient> = listed
-        .iter()
-        .filter_map(|project| {
-            project
-                .client
-                .as_ref()
-                .map(|client| (project.project.as_str(), client))
-        })
-        .collect();
+        if held_back > 0 {
+            warn!(
+                target = self.name,
+                "{held_back} held back: their digest could not be resolved; they are retried next run"
+            );
+        }
 
-    let mut budget = pass.budget;
-    let mut abandoned = false;
-    let mut probed = false;
-    while budget > 0 && !abandoned {
-        // One round: at most one reference per live project, and never more
-        // than the budget. A project that fails to list or delete therefore
-        // wastes at most one slot.
+        if let Backend::Packages { .. } = backend {
+            let mut seen: BTreeSet<u64> = BTreeSet::new();
+            for slot in &mut self.slots {
+                slot.references
+                    .retain(|reference| match reference.version_id {
+                        Some(id) => seen.insert(id),
+                        None => true,
+                    });
+                slot.dead = slot.references.is_empty();
+            }
+        }
+
+        self.clients = listed
+            .iter()
+            .filter_map(|project| {
+                project
+                    .client
+                    .as_ref()
+                    .map(|client| (project.project.as_str(), client))
+            })
+            .collect();
+    }
+
+    /// Take the next reference of every live project, at most one each and
+    /// never more than the budget.
+    fn window(&mut self) -> Vec<(usize, Candidate)> {
         let mut window: Vec<(usize, Candidate)> = Vec::new();
-        for (index, slot) in slots.iter_mut().enumerate() {
-            if budget == 0 {
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if self.budget == 0 {
                 break;
             }
             if slot.dead {
@@ -850,7 +978,7 @@ async fn prune_target(
             let Some(reference) = slot.references.pop_front() else {
                 continue;
             };
-            budget -= 1;
+            self.budget -= 1;
             window.push((
                 index,
                 Candidate {
@@ -859,105 +987,123 @@ async fn prune_target(
                 },
             ));
         }
-        if window.is_empty() {
-            break;
-        }
+        window
+    }
 
-        if pass.dry_run {
-            // The first reference of the target is deleted for real: it probes
-            // whether the endpoint deletes at all, so a `405` reaches the
-            // report instead of turning into plans. A probe that really went is
-            // counted and listed like any other deletion; everything after it
-            // is planned only (`prune_targets` explains why).
-            if !probed {
-                probed = true;
-                let mut window = window.into_iter();
-                let Some((index, candidate)) = window.next() else {
-                    break;
-                };
-                let repo = format!("{namespace}/{}", candidate.project);
-                let client = clients.get(candidate.project.as_str()).copied();
-                let outcome = delete_one(backend, client, &repo, &candidate).await;
-                if matches!(outcome, Deleted::Unsupported) {
-                    warn!(
-                        target = target.name.as_str(),
-                        "endpoint does not support deletes; skipping the target"
-                    );
-                    note_skip(target, report);
-                    abandoned = true;
-                    // The probed reference was only refused, so it waits like
-                    // the rest; that one was already taken off its slot.
-                    report.deferred += 1;
-                    for (index, candidate) in window {
-                        slots[index].references.push_front(candidate.reference);
-                    }
-                    continue;
-                }
-                match outcome {
-                    Deleted::Missing => budget += 1,
-                    Deleted::Pruned(_) => {
-                        // The probe really went; it counts and is listed like
-                        // any other planned deletion, so count and lines agree.
-                        report.pruned += 1;
-                        report.lines.push(display_reference(
-                            &format!("{registry}/{namespace}/{}", candidate.project),
-                            &candidate.reference,
-                        ));
-                    }
-                    Deleted::Denied(reason) => {
-                        report.failed += 1;
-                        budget += 1;
-                        note_skip(target, report);
-                        warn!(
-                            target = target.name.as_str(),
-                            project = slots[index].project.as_str(),
-                            reason,
-                            "delete denied; abandoning the project"
-                        );
-                        slots[index].dead = true;
-                    }
-                    Deleted::Failed(_) => report.failed += 1,
-                    Deleted::Unsupported => {}
-                }
-                for (_, candidate) in window {
-                    report.pruned += 1;
-                    report.lines.push(display_reference(
-                        &format!("{registry}/{namespace}/{}", candidate.project),
-                        &candidate.reference,
-                    ));
-                }
-            } else {
-                // Planned only, but each one counts like a deletion: the lines
-                // and the count describe the same plan.
-                for (_, candidate) in &window {
-                    report.pruned += 1;
-                    report.lines.push(display_reference(
-                        &format!("{registry}/{namespace}/{}", candidate.project),
-                        &candidate.reference,
-                    ));
-                }
+    /// Plan one round, deleting only the target's first reference for real.
+    ///
+    /// Returns whether the rounds continue. The first reference of the target
+    /// doubles as the capability probe: deleting it for real makes a `405` reach
+    /// the report instead of turning into plans, and it is counted and listed
+    /// like any other deletion; everything after it is planned only
+    /// (`prune_targets` explains why).
+    async fn dry_round(
+        &mut self,
+        window: Vec<(usize, Candidate)>,
+        backend: &Backend,
+        target: &TargetConfig,
+        report: &mut PruneReport,
+    ) -> bool {
+        if self.probed {
+            // Planned only, but each one counts like a deletion: the lines
+            // and the count describe the same plan.
+            for (_, candidate) in &window {
+                report.pruned += 1;
+                report.lines.push(display_reference(
+                    &self.places.of(&candidate.project),
+                    &candidate.reference,
+                ));
             }
-            continue;
+            return true;
         }
 
+        self.probed = true;
+        let mut window = window.into_iter();
+        let Some((index, candidate)) = window.next() else {
+            return false;
+        };
+        let repo = format!("{}/{}", self.places.namespace, candidate.project);
+        let client = self.clients.get(candidate.project.as_str()).copied();
+        let outcome = delete_one(backend, client, &repo, &candidate).await;
+        if matches!(outcome, Deleted::Unsupported) {
+            warn!(
+                target = self.name,
+                "endpoint does not support deletes; skipping the target"
+            );
+            note_skip(target, report);
+            self.abandoned = true;
+            // The probed reference was only refused, so it waits like
+            // the rest; that one was already taken off its slot.
+            report.deferred += 1;
+            for (index, candidate) in window {
+                self.slots[index].references.push_front(candidate.reference);
+            }
+            return true;
+        }
+        match outcome {
+            Deleted::Missing => self.budget += 1,
+            Deleted::Pruned(_) => {
+                // The probe really went; it counts and is listed like
+                // any other planned deletion, so count and lines agree.
+                report.pruned += 1;
+                report.lines.push(display_reference(
+                    &self.places.of(&candidate.project),
+                    &candidate.reference,
+                ));
+            }
+            Deleted::Denied(reason) => {
+                report.failed += 1;
+                self.budget += 1;
+                note_skip(target, report);
+                warn!(
+                    target = self.name,
+                    project = self.slots[index].project.as_str(),
+                    reason,
+                    "delete denied; abandoning the project"
+                );
+                self.slots[index].dead = true;
+            }
+            Deleted::Failed(_) => report.failed += 1,
+            Deleted::Unsupported => {}
+        }
+        for (_, candidate) in window {
+            report.pruned += 1;
+            report.lines.push(display_reference(
+                &self.places.of(&candidate.project),
+                &candidate.reference,
+            ));
+        }
+        true
+    }
+
+    /// Delete one reference per windowed project and fold the outcomes back.
+    async fn delete_round(
+        &mut self,
+        ctx: &Ctx,
+        pass: &Pass<'_>,
+        target: &TargetConfig,
+        backend: &Backend,
+        window: Vec<(usize, Candidate)>,
+        report: &mut PruneReport,
+    ) {
         let outcomes: Vec<(usize, Deleted)> =
             futures::stream::iter(window.iter().map(|(slot, candidate)| async {
-                let repo = format!("{namespace}/{}", candidate.project);
-                let client = clients.get(candidate.project.as_str()).copied();
+                let repo = format!("{}/{}", self.places.namespace, candidate.project);
+                let client = self.clients.get(candidate.project.as_str()).copied();
                 let outcome = delete_one(backend, client, &repo, candidate).await;
                 record(
                     ctx,
                     pass,
                     target,
-                    &format!("{registry}/{repo}"),
+                    &self.places.of(&candidate.project),
                     &candidate.reference,
                     &outcome,
-                    &index,
+                    self.index,
                 )
                 .await;
                 (*slot, outcome)
             }))
-            .buffer_unordered(concurrency)
+            .buffer_unordered(self.concurrency)
             .collect()
             .await;
 
@@ -967,27 +1113,27 @@ async fn prune_target(
                 continue;
             };
             match outcome {
-                Deleted::Missing => budget += 1,
+                Deleted::Missing => self.budget += 1,
                 Deleted::Pruned(_) => report.pruned += 1,
                 Deleted::Unsupported => {
                     note_skip(target, report);
-                    abandoned = true;
-                    budget += 1;
+                    self.abandoned = true;
+                    self.budget += 1;
                     // The reference was only refused, so it waits like the rest
                     // of the target instead of vanishing from the counts.
-                    slots[index].references.push_front(candidate.reference);
+                    self.slots[index].references.push_front(candidate.reference);
                 }
                 Deleted::Denied(reason) => {
                     report.failed += 1;
-                    budget += 1;
+                    self.budget += 1;
                     note_skip(target, report);
                     warn!(
-                        target = target.name.as_str(),
-                        project = slots[index].project.as_str(),
+                        target = self.name,
+                        project = self.slots[index].project.as_str(),
                         reason,
                         "delete denied; abandoning the project"
                     );
-                    slots[index].dead = true;
+                    self.slots[index].dead = true;
                 }
                 Deleted::Failed(_) => {
                     report.failed += 1;
@@ -995,18 +1141,14 @@ async fn prune_target(
             }
         }
     }
-    // Everything still queued was either stopped by the budget or belongs to
-    // a dead project; both wait for the next run.
-    report.deferred += slots
-        .iter()
-        .map(|slot| slot.references.len())
-        .sum::<usize>();
 
-    if !pass.dry_run && report.targets_skipped.contains(&target.name) {
-        warn!(
-            target = target.name.as_str(),
-            "the target is reported as skipped; see the warnings above"
-        );
+    /// Count the references the rounds left queued; they wait for the next run.
+    fn defer_rest(&self, report: &mut PruneReport) {
+        report.deferred += self
+            .slots
+            .iter()
+            .map(|slot| slot.references.len())
+            .sum::<usize>();
     }
 }
 
@@ -1042,7 +1184,7 @@ async fn protection_and_index(
         Vec::new()
     });
     let incidents = ledger
-        .incidents(IncidentFilter::default())
+        .incidents(&IncidentFilter::default())
         .unwrap_or_else(|error| {
             warn!(
                 target = target.name.as_str(),
@@ -1127,7 +1269,7 @@ async fn list_references(
             token,
         } => {
             let package = format!("{repository}/{project}");
-            let client = PackagesClient::new(api_base, owner, &package, token.clone())
+            let client = PackagesClient::new(api_base, owner, &package, token)
                 .map_err(|error| ListFailure::Failed(redact_secrets(&error.to_string())))?;
             let versions = client.versions().await.map_err(list_failure)?;
             let references = versions.into_iter().map(reference_from_version).collect();
@@ -1483,11 +1625,18 @@ mod tests {
         }
     }
 
-    fn target(name: &str, kind: TargetKind, enabled: bool) -> TargetConfig {
+    /// Whether a test target is enabled in the configuration.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Switch {
+        Enabled,
+        Disabled,
+    }
+
+    fn target(name: &str, kind: TargetKind, switch: Switch) -> TargetConfig {
         TargetConfig {
             name: name.to_string(),
             kind,
-            enabled,
+            enabled: switch == Switch::Enabled,
             registry: Some("registry.example".to_string()),
             namespace: Some("owner/repository".to_string()),
             url: None,
@@ -1508,9 +1657,9 @@ mod tests {
     #[test]
     fn selected_targets_defaults_to_every_enabled_oci_target() {
         let config = config_of(vec![
-            target("oci", TargetKind::Oci, true),
-            target("rsync", TargetKind::Rsync, true),
-            target("off", TargetKind::Oci, false),
+            target("oci", TargetKind::Oci, Switch::Enabled),
+            target("rsync", TargetKind::Rsync, Switch::Enabled),
+            target("off", TargetKind::Oci, Switch::Disabled),
         ]);
 
         assert_eq!(
@@ -1522,8 +1671,8 @@ mod tests {
     #[test]
     fn selected_targets_dedups_and_follows_the_configuration_order() {
         let config = config_of(vec![
-            target("a", TargetKind::Oci, true),
-            target("b", TargetKind::Oci, true),
+            target("a", TargetKind::Oci, Switch::Enabled),
+            target("b", TargetKind::Oci, Switch::Enabled),
         ]);
         let requested = vec!["b".to_string(), "a".to_string(), "b".to_string()];
 
@@ -1536,9 +1685,9 @@ mod tests {
     #[test]
     fn selected_targets_rejects_a_name_that_is_not_an_enabled_oci_target() {
         let config = config_of(vec![
-            target("oci", TargetKind::Oci, true),
-            target("rsync", TargetKind::Rsync, true),
-            target("off", TargetKind::Oci, false),
+            target("oci", TargetKind::Oci, Switch::Enabled),
+            target("rsync", TargetKind::Rsync, Switch::Enabled),
+            target("off", TargetKind::Oci, Switch::Disabled),
         ]);
 
         for (name, reason) in [
@@ -1560,7 +1709,7 @@ mod tests {
     #[test]
     fn wanted_collects_the_tag_and_the_archive_tag() {
         let plain = artifact("19.4.46", &sha('a'));
-        let archived = artifact("19.4.47", &sha('b')).with_superseded(true);
+        let archived = artifact("19.4.47", &sha('b')).mark_superseded();
 
         let wanted = wanted(&[&plain, &archived]);
 
@@ -1758,7 +1907,7 @@ mod tests {
             10,
         );
 
-        assert!(planned.delete.is_empty());
+        assert_eq!(planned.delete, []);
         assert_eq!(planned.kept_untagged, 0);
     }
 
@@ -1775,7 +1924,7 @@ mod tests {
             10,
         );
 
-        assert!(planned.delete.is_empty());
+        assert_eq!(planned.delete, []);
     }
 
     #[test]
@@ -1794,7 +1943,7 @@ mod tests {
             10,
         );
 
-        assert!(planned.delete.is_empty());
+        assert_eq!(planned.delete, []);
     }
 
     #[test]
@@ -1807,7 +1956,7 @@ mod tests {
 
         let planned = plan(&Wanted::default(), &protection, &listed, at(10), 10);
 
-        assert!(planned.delete.is_empty());
+        assert_eq!(planned.delete, []);
         assert_eq!(planned.kept_untagged, 1);
     }
 
@@ -1826,7 +1975,7 @@ mod tests {
             10,
         );
 
-        assert!(planned.delete.is_empty());
+        assert_eq!(planned.delete, []);
         assert_eq!(planned.kept_untagged, 1);
     }
 
@@ -1842,7 +1991,7 @@ mod tests {
             10,
         );
 
-        assert!(planned.delete.is_empty());
+        assert_eq!(planned.delete, []);
         assert_eq!(planned.kept_untagged, 1);
     }
 
@@ -1881,7 +2030,7 @@ mod tests {
         let oldest = tagged("oldest", &digest('a'), Some(at(1)));
         let middle = tagged("middle", &digest('b'), Some(at(2)));
         let newest = tagged("newest", &digest('c'), Some(at(3)));
-        let listed = vec![newest.clone(), oldest.clone(), middle.clone()];
+        let listed = vec![newest, oldest.clone(), middle];
 
         let planned = plan(
             &Wanted::default(),
@@ -1900,7 +2049,7 @@ mod tests {
         let older = tagged("19.4.46-debian-13-amd64", &digest('a'), Some(at(1)));
         let newer = tagged("19.4.46-debian-13-amd64", &digest('b'), Some(at(3)));
         let undated = tagged("19.4.46-debian-13-amd64", &digest('c'), None);
-        let listed = vec![older.clone(), newer.clone(), undated.clone()];
+        let listed = vec![older.clone(), newer, undated.clone()];
 
         let planned = plan(
             &wanted_tags(&["19.4.46-debian-13-amd64"]),
@@ -1917,7 +2066,7 @@ mod tests {
     fn an_older_version_sharing_a_wanted_tag_is_deleted() {
         let older = tagged("keep", &digest('a'), Some(at(1)));
         let newer = tagged("keep", &digest('b'), Some(at(2)));
-        let listed = vec![older.clone(), newer.clone()];
+        let listed = vec![older.clone(), newer];
 
         let planned = plan(
             &wanted_tags(&["keep"]),
@@ -1949,7 +2098,7 @@ mod tests {
             10,
         );
 
-        assert!(planned.delete.is_empty());
+        assert_eq!(planned.delete, []);
         assert_eq!(planned.kept_shared, 1);
     }
 
@@ -1967,7 +2116,7 @@ mod tests {
             10,
         );
 
-        assert!(planned.delete.is_empty());
+        assert_eq!(planned.delete, []);
         assert_eq!(planned.kept_shared, 1);
     }
 
@@ -2003,7 +2152,7 @@ mod tests {
 
         let planned = plan(&Wanted::default(), &protection, &listed, at(10), 10);
 
-        assert!(planned.delete.is_empty());
+        assert_eq!(planned.delete, []);
         assert_eq!(planned.kept_shared, 1);
     }
 

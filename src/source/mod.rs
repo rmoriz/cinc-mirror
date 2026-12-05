@@ -286,7 +286,7 @@ impl Source {
             config.ftp_port,
             config.ftp_base_path.clone(),
         );
-        source.transports = config.transports.clone();
+        source.transports.clone_from(&config.transports);
         Ok(source)
     }
 
@@ -330,7 +330,7 @@ impl Source {
             config.ftp_port,
             config.ftp_base_path.clone(),
         );
-        source.transports = config.transports.clone();
+        source.transports = config.transports;
         source.payload = Some(transports);
         Ok(source)
     }
@@ -381,7 +381,7 @@ impl Source {
     /// [`SourceError::HttpStatus`] on a non-success status and
     /// [`SourceError::Index`] when the body is not a directory listing.
     pub async fn list(&self, dir: &str) -> Result<Vec<IndexEntry>, SourceError> {
-        let url = ensure_https(join_path(&self.https_base, dir, true)?)?;
+        let url = ensure_https(join_path(&self.https_base, dir, Trailing::Slash)?)?;
         let fetched = self.fetcher.get(&url).await?;
         ensure_https(fetched.final_url.clone())?;
 
@@ -411,7 +411,7 @@ impl Source {
     /// [`SourceError::HttpStatus`] on a non-success status and
     /// [`SourceError::Metadata`] when the document cannot be parsed.
     pub async fn metadata(&self, path: &str) -> Result<Metadata, SourceError> {
-        let url = ensure_https(join_path(&self.https_base, path, false)?)?;
+        let url = ensure_https(join_path(&self.https_base, path, Trailing::Bare)?)?;
         let fetched = self.fetcher.get(&url).await?;
         ensure_https(fetched.final_url.clone())?;
 
@@ -475,21 +475,23 @@ impl Source {
 
         self.transports
             .iter()
-            .map(|kind| match kind {
-                TransportKind::Ftp => Arc::new(FtpTransport::new(
-                    self.ftp_host.clone(),
-                    self.ftp_port,
-                    self.ftp_base_path.clone(),
-                )) as Arc<dyn PayloadTransport>,
-                TransportKind::Ftps => Arc::new(FtpsTransport::new(
-                    self.ftp_host.clone(),
-                    self.ftp_port,
-                    self.ftp_base_path.clone(),
-                )),
-                TransportKind::Https => Arc::new(HttpsTransport::with_client(
-                    self.https_base.clone(),
-                    Arc::clone(&self.payload_client),
-                )),
+            .map(|kind| -> Arc<dyn PayloadTransport> {
+                match kind {
+                    TransportKind::Ftp => Arc::new(FtpTransport::new(
+                        self.ftp_host.clone(),
+                        self.ftp_port,
+                        self.ftp_base_path.clone(),
+                    )),
+                    TransportKind::Ftps => Arc::new(FtpsTransport::new(
+                        self.ftp_host.clone(),
+                        self.ftp_port,
+                        self.ftp_base_path.clone(),
+                    )),
+                    TransportKind::Https => Arc::new(HttpsTransport::with_client(
+                        self.https_base.clone(),
+                        Arc::clone(&self.payload_client),
+                    )),
+                }
             })
             .collect()
     }
@@ -551,8 +553,21 @@ pub enum SourceError {
     },
 }
 
+/// Whether a generated URL keeps a trailing slash.
+///
+/// A directory URL needs the slash to name the collection; a file URL ends at
+/// its last segment. The two are different resources, so the caller says which
+/// one it wants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trailing {
+    /// End the path with a slash, naming a directory.
+    Slash,
+    /// End at the last segment, naming one file.
+    Bare,
+}
+
 /// Append `path` to `base`, optionally as a directory URL.
-fn join_path(base: &Url, path: &str, trailing_slash: bool) -> Result<Url, SourceError> {
+fn join_path(base: &Url, path: &str, trailing: Trailing) -> Result<Url, SourceError> {
     let mut url = base.clone();
     url.set_query(None);
     url.set_fragment(None);
@@ -572,7 +587,7 @@ fn join_path(base: &Url, path: &str, trailing_slash: bool) -> Result<Url, Source
             segments.push(segment);
         }
 
-        if trailing_slash {
+        if trailing == Trailing::Slash {
             segments.push("");
         }
     }
@@ -707,7 +722,7 @@ mod tests {
         let source = Source::new(&config()).expect("source");
 
         assert_eq!(
-            join_path(&source.https_base, "stable/cinc", true)
+            join_path(&source.https_base, "stable/cinc", Trailing::Slash)
                 .expect("url")
                 .as_str(),
             "https://downloads.cinc.sh/files/stable/cinc/"
@@ -716,7 +731,7 @@ mod tests {
             join_path(
                 &source.https_base,
                 "/stable/cinc/19.4.46/debian/13/cinc_19.4.46-1_amd64.deb.metadata.json",
-                false
+                Trailing::Bare
             )
             .expect("url")
             .as_str(),
@@ -730,7 +745,9 @@ mod tests {
         let base = Url::parse("https://example.org/files").expect("base url");
 
         assert_eq!(
-            join_path(&base, "stable", true).expect("url").as_str(),
+            join_path(&base, "stable", Trailing::Slash)
+                .expect("url")
+                .as_str(),
             "https://example.org/files/stable/"
         );
     }
@@ -740,7 +757,8 @@ mod tests {
         let base = Url::parse(DEFAULT_HTTPS_BASE).expect("base url");
 
         for path in ["../etc/passwd", "stable/../../etc"] {
-            let error = join_path(&base, path, false).expect_err("traversal must be rejected");
+            let error =
+                join_path(&base, path, Trailing::Bare).expect_err("traversal must be rejected");
             assert!(matches!(error, SourceError::Config { .. }), "{error:?}");
         }
     }

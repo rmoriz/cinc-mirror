@@ -86,7 +86,13 @@ redundant_clone = "warn"                 # a clone whose original is never used 
 rc_buffer = "warn"                       # Rc<String> / Rc<Vec<T>>: use Rc<str> / Rc<[T]>
 
 # Evolution.
-exhaustive_enums = "warn"                # [lib] exported enums are #[non_exhaustive] (quiet in binaries)
+# The library half of this crate exists so the binary's work is testable across
+# a module boundary, not as an API for other crates. Its enums are closed sets —
+# `StartupMode`, `TargetKind`, `EventKind`, the exit-code set — and exhaustive
+# matching is what makes a new variant a compile error at every match site.
+# `#[non_exhaustive]` would buy an evolution guarantee nobody consumes and cost
+# that check, so the lint stays off for this crate only.
+exhaustive_enums = "allow"
 
 # Idioms.
 string_add = "warn"                      # build strings with format! or push_str, not +

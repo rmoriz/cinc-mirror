@@ -4,8 +4,11 @@
 //! every helper, so dead-code warnings are expected and suppressed here rather
 //! than repeated at each item.
 
-#![allow(dead_code)]
+#![expect(
+    dead_code,
+    reason = "each test binary includes this module but uses only part of it"
+)]
 
-pub mod mirror;
-pub mod packages;
-pub mod registry;
+pub(crate) mod mirror;
+pub(crate) mod packages;
+pub(crate) mod registry;

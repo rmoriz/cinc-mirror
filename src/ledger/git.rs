@@ -1143,7 +1143,7 @@ mod tests {
     }
 
     fn store(workdir: &Path, url: &str) -> LedgerStore {
-        LedgerStore::new(workdir.to_path_buf(), url.to_string(), BRANCH.to_string())
+        LedgerStore::new(workdir, url, BRANCH)
     }
 
     /// The fallback inside `init_orphan_branch`: the branch appeared between our

@@ -12,7 +12,18 @@
 //! another error), `4` a live foreign lease, `5` configuration or auth, `64`
 //! usage. `1` is the documented internal-error code for anything unclassified.
 
+// The binary's interface is its output: the report goes to stdout and the
+// diagnostics (ledger lines, warnings, `error:`) to stderr, which is what the
+// scripts and the shell wrappers in the README consume. The library never
+// prints — it logs through `tracing` — so the two lints stay on there.
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "the CLI reports on stdout and its diagnostics on stderr"
+)]
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode};
 use std::sync::Arc;
@@ -65,6 +76,54 @@ const LEASE_TTL: Duration = Duration::from_secs(10 * 60);
 /// How often the background task extends the lease.
 const LEASE_REFRESH: Duration = Duration::from_secs(60);
 
+/// Whether a command may run when the ledger remote cannot be reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeaseMode {
+    /// Continue without the lease and say so on stderr.
+    AllowUnleased,
+    /// Stop: a command that writes needs both the lease and the remote.
+    Require,
+}
+
+impl LeaseMode {
+    const fn allows_unleased(self) -> bool {
+        matches!(self, Self::AllowUnleased)
+    }
+}
+
+/// How a command renders its report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Output {
+    /// The text summary a human reads.
+    Text,
+    /// The JSON document a script reads.
+    Json,
+}
+
+/// Whether a command carries its changes out or only reports them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Apply {
+    /// Carry the changes out.
+    Live,
+    /// Print what would be done and write nothing.
+    DryRun,
+}
+
+impl Apply {
+    const fn is_dry_run(self) -> bool {
+        matches!(self, Self::DryRun)
+    }
+}
+
+/// How far a prune pass reaches beyond the projects its filters name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sweep {
+    /// Also delete packages of projects the configuration no longer names.
+    Orphans,
+    /// Touch only the projects the filters selected.
+    InScope,
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     load_env_file();
@@ -77,16 +136,16 @@ async fn main() -> ExitCode {
                 clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
             );
             let _ = error.print();
-            return ExitCode::from(if informational { EXIT_OK } else { EXIT_USAGE } as u8);
+            return exit_status(if informational { EXIT_OK } else { EXIT_USAGE });
         }
     };
 
     init_tracing(cli.log_format);
     match run(cli).await {
-        Ok(code) => ExitCode::from(code as u8),
+        Ok(code) => exit_status(code),
         Err(error) => {
             eprintln!("error: {}", redact_secrets(&format!("{error:#}")));
-            ExitCode::from(exit_code(&error) as u8)
+            exit_status(exit_code(&error))
         }
     }
 }
@@ -144,6 +203,16 @@ fn init_tracing(format: LogFormat) {
             let _ = builder.json().try_init();
         }
     }
+}
+
+/// Map the specification's exit code to the process status.
+///
+/// [`ExitCode`] holds a `u8` and every code this crate returns is one of the
+/// documented values (`0`–`5`, `64`). A value that does not fit is an internal
+/// bug, so it is reported as `1` rather than truncated into another code's
+/// meaning.
+fn exit_status(code: i32) -> ExitCode {
+    ExitCode::from(u8::try_from(code).unwrap_or(1))
 }
 
 /// Map a typed failure to the specification's exit code.
@@ -249,19 +318,25 @@ struct PushFailure {
 async fn run(cli: Cli) -> anyhow::Result<i32> {
     let config_path = selected_config_path(cli.config.clone());
     let config = Config::load(config_path.as_deref())?;
-    let allow_unleased = cli.allow_unleased || ci_environment();
+    // `--allow-unleased` and a CI environment both mean "no other run competes
+    // for the ledger here, so carry on without the lease and say so".
+    let lease = if cli.allow_unleased || ci_environment() {
+        LeaseMode::AllowUnleased
+    } else {
+        LeaseMode::Require
+    };
 
     match cli.cmd {
         Command::Config { action } => config_command(&config, config_path.as_deref(), action).await,
         Command::Targets { action } => targets_command(&config, action).await,
-        Command::Mirror(args) => mirror_command(&config, args, allow_unleased).await,
-        Command::Backfill(args) => backfill_command(&config, args, allow_unleased).await,
-        Command::Plan(args) => plan_command(&config, args, allow_unleased).await,
-        Command::Verify(args) => verify_command(&config, args, allow_unleased).await,
-        Command::Repair(args) => repair_command(&config, args, allow_unleased).await,
-        Command::Prune(args) => prune_command(&config, args, allow_unleased).await,
-        Command::Incidents { action } => incidents_command(&config, action, allow_unleased).await,
-        Command::Ledger { action } => ledger_command(&config, action, allow_unleased).await,
+        Command::Mirror(args) => mirror_command(&config, args, lease).await,
+        Command::Backfill(args) => backfill_command(&config, args, lease).await,
+        Command::Plan(args) => plan_command(&config, args, lease).await,
+        Command::Verify(args) => verify_command(&config, args, lease).await,
+        Command::Repair(args) => repair_command(&config, args, lease).await,
+        Command::Prune(args) => prune_command(&config, args, lease).await,
+        Command::Incidents { action } => incidents_command(&config, action, lease).await,
+        Command::Ledger { action } => ledger_command(&config, action, lease).await,
     }
 }
 
@@ -281,7 +356,11 @@ fn new_run_id() -> String {
     let now = Utc::now();
     let mut random = [0_u8; 4];
     rand::thread_rng().fill(&mut random);
-    let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    let mut suffix = String::with_capacity(random.len() * 2);
+    for byte in random {
+        // Formatting into a `String` cannot fail.
+        let _ = write!(suffix, "{byte:02x}");
+    }
     format!("{}-{suffix}", now.format("%Y%m%dT%H%M%SZ"))
 }
 
@@ -360,13 +439,13 @@ impl LedgerEnv {
 }
 
 /// Open the local ledger and bring it in line with the remote branch.
-fn open_ledger(config: &Config, allow_unleased: bool) -> anyhow::Result<LedgerEnv> {
+fn open_ledger(config: &Config, lease: LeaseMode) -> anyhow::Result<LedgerEnv> {
     let state_dir = expand_tilde(&config.state_dir);
     let mut ledger = Ledger::open(&state_dir)?;
 
     let remote = match resolve_ledger_remote(&config.ledger.remote) {
         Ok(remote) => remote,
-        Err(error) if allow_unleased => {
+        Err(error) if lease.allows_unleased() => {
             let reason = format!("{error:#}");
             tracing::warn!(%reason, "continuing without the ledger remote");
             return Ok(LedgerEnv {
@@ -380,9 +459,9 @@ fn open_ledger(config: &Config, allow_unleased: bool) -> anyhow::Result<LedgerEn
     };
 
     let store = LedgerStore::new(
-        state_dir.join(LEDGER_WORKTREE),
-        remote,
-        config.ledger.branch.clone(),
+        &state_dir.join(LEDGER_WORKTREE),
+        &remote,
+        &config.ledger.branch,
     );
     let synced = store
         .sync()
@@ -398,7 +477,7 @@ fn open_ledger(config: &Config, allow_unleased: bool) -> anyhow::Result<LedgerEn
                 state_dir,
             })
         }
-        Err(error) if allow_unleased => {
+        Err(error) if lease.allows_unleased() => {
             let reason = format!("{error:#}");
             tracing::warn!(%reason, "continuing without the ledger remote");
             Ok(LedgerEnv {
@@ -503,19 +582,19 @@ impl Drop for LeaseGuard {
 /// the run then proceeds unleased and says so. A live foreign lease is never
 /// downgraded — the flag cannot bypass the holder, so [`LeaseError::Busy`]
 /// always stops the command with exit code `4`.
-async fn acquire_lease(
+fn acquire_lease(
     env: &LedgerEnv,
     run_id: &str,
-    allow_unleased: bool,
+    lease: LeaseMode,
 ) -> anyhow::Result<Option<LeaseGuard>> {
     let Some(store) = env.store.as_ref() else {
         return Ok(None);
     };
     match Lease::acquire(store, run_id, LEASE_TTL) {
-        Ok(Some(lease)) => Ok(Some(LeaseGuard::start(lease))),
+        Ok(Some(held)) => Ok(Some(LeaseGuard::start(held))),
         Ok(None) => Ok(None),
         Err(error @ LeaseError::Busy { .. }) => Err(error.into()),
-        Err(error) if allow_unleased => {
+        Err(error) if lease.allows_unleased() => {
             tracing::warn!(%error, "continuing without the ledger lease");
             Ok(None)
         }
@@ -676,7 +755,8 @@ fn describe_policy(policy: &ProjectPolicy, global_floor: Option<&str>) -> String
         versions.push_str(",all_versions");
     }
     if !policy.versions.is_empty() {
-        versions.push_str(&format!(",globs={}", policy.versions.join(",")));
+        // Formatting into a `String` cannot fail.
+        let _ = write!(versions, ",globs={}", policy.versions.join(","));
     }
 
     let state = if policy.enabled { "" } else { " disabled" };
@@ -712,8 +792,7 @@ fn describe_target(target: &TargetConfig) -> String {
             target
                 .url
                 .as_deref()
-                .map(redact_url)
-                .unwrap_or_else(|| "-".to_string())
+                .map_or_else(|| "-".to_string(), redact_url)
         ),
     }
 }
@@ -879,28 +958,21 @@ fn take_ledger(ctx: Ctx) -> Ledger {
 async fn mirror_command(
     config: &Config,
     args: MirrorArgs,
-    allow_unleased: bool,
+    lease: LeaseMode,
 ) -> anyhow::Result<i32> {
-    run_mirror_like(
-        config,
-        &args.filters,
-        args.run,
-        allow_unleased,
-        BackfillMode::Mirror,
-    )
-    .await
+    run_mirror_like(config, &args.filters, args.run, lease, BackfillMode::Mirror).await
 }
 
 async fn backfill_command(
     config: &Config,
     args: BackfillArgs,
-    allow_unleased: bool,
+    lease: LeaseMode,
 ) -> anyhow::Result<i32> {
     run_mirror_like(
         config,
         &args.filters,
         args.run,
-        allow_unleased,
+        lease,
         BackfillMode::Backfill,
     )
     .await
@@ -917,16 +989,23 @@ async fn run_mirror_like(
     base: &Config,
     filters: &ScopeFilterArgs,
     run_args: RunArgs,
-    allow_unleased: bool,
+    lease: LeaseMode,
     mode: BackfillMode,
 ) -> anyhow::Result<i32> {
     let (config, scope) = prepare_config(base, filters)?;
     let run_id = new_run_id();
-    let mut env = open_ledger(&config, allow_unleased)?;
-    let guard = acquire_lease(&env, &run_id, allow_unleased).await?;
+    let mut env = open_ledger(&config, lease)?;
+    let guard = acquire_lease(&env, &run_id, lease)?;
 
+    // The retention pass is resolved here, where the configuration is known, so
+    // that a sweep request can only widen a pass that is already on.
     let mut opts = run_args.to_run_opts();
-    opts.sweep_orphans = filters.projects.is_empty() && filters.versions.is_empty();
+    if run_args.prune || config.retention.prune {
+        opts.retention = runner::Retention::Selected;
+    }
+    if filters.projects.is_empty() && filters.versions.is_empty() {
+        opts.retention = opts.retention.with_orphans();
+    }
     if mode == BackfillMode::Backfill {
         let fingerprint = policy_fingerprint(&scope);
         let cursor = env.ledger()?.cursor(&fingerprint)?;
@@ -964,7 +1043,12 @@ async fn run_mirror_like(
         }
     };
 
-    print_summary(&summary, run_args.json);
+    let output = if run_args.json {
+        Output::Json
+    } else {
+        Output::Text
+    };
+    print_summary(&summary, output);
     if run_args.dry_run {
         println!("dry run: {} artifact(s) would be queued", summary.queued);
     }
@@ -979,16 +1063,17 @@ async fn run_mirror_like(
     Ok(summary.exit_code)
 }
 
-fn print_summary(summary: &Summary, json: bool) {
-    if json {
-        println!("{}", summary.to_json());
-    } else {
-        // A dry run lists what it would delete, one reference per line, before
-        // the text summary; the JSON summary leaves the lines out.
-        for line in &summary.prune_lines {
-            println!("{line}");
+fn print_summary(summary: &Summary, output: Output) {
+    match output {
+        Output::Json => println!("{}", summary.to_json()),
+        Output::Text => {
+            // A dry run lists what it would delete, one reference per line,
+            // before the text summary; the JSON summary leaves the lines out.
+            for line in &summary.prune_lines {
+                println!("{line}");
+            }
+            println!("{}", summary.to_text());
         }
-        println!("{}", summary.to_text());
     }
 }
 
@@ -1005,9 +1090,9 @@ fn policy_fingerprint(scope: &ResolvedScope) -> String {
 // plan
 // ---------------------------------------------------------------------------
 
-async fn plan_command(base: &Config, args: PlanArgs, allow_unleased: bool) -> anyhow::Result<i32> {
+async fn plan_command(base: &Config, args: PlanArgs, lease: LeaseMode) -> anyhow::Result<i32> {
     let (config, scope) = prepare_config(base, &args.filters)?;
-    let mut env = open_ledger(&config, allow_unleased)?;
+    let mut env = open_ledger(&config, lease)?;
     let source_config = SourceConfig::from_config(&config)?;
     let source = Source::new(&source_config)?;
     let (satisfied, overrides) = {
@@ -1162,8 +1247,18 @@ fn print_plan(estimate: &Plan, by: PlanGrouping) {
     }
 }
 
+/// Render a byte count the way the plan report does: exact below a kibibyte, one
+/// decimal above it.
 fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    // Only the leading digit group reaches the output: the quotient is printed
+    // with `{value:.1}`, so the 52-bit mantissa is far more precision than the
+    // report shows.
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_precision_loss,
+        reason = "the value is printed with one decimal digit"
+    )]
     let mut value = bytes as f64;
     let mut unit = 0;
     while value >= 1024.0 && unit + 1 < UNITS.len() {
@@ -1181,15 +1276,11 @@ fn human_bytes(bytes: u64) -> String {
 // verify / repair
 // ---------------------------------------------------------------------------
 
-async fn verify_command(
-    base: &Config,
-    args: VerifyArgs,
-    allow_unleased: bool,
-) -> anyhow::Result<i32> {
+async fn verify_command(base: &Config, args: VerifyArgs, lease: LeaseMode) -> anyhow::Result<i32> {
     let config = base.clone();
     config.validate()?;
     let run_id = new_run_id();
-    let mut env = open_ledger(&config, allow_unleased)?;
+    let mut env = open_ledger(&config, lease)?;
     let ledger = env.take_ledger()?;
     let ctx = build_context(config, ResolvedScope::default(), ledger, run_id)?;
     let report = verify::run(&ctx, args.to_opts()).await?;
@@ -1222,15 +1313,11 @@ fn verify_json(report: &cinc_mirror::verify::VerifyReport) -> String {
     .unwrap_or_else(|_| "{}".to_string())
 }
 
-async fn repair_command(
-    base: &Config,
-    args: RepairArgs,
-    allow_unleased: bool,
-) -> anyhow::Result<i32> {
+async fn repair_command(base: &Config, args: RepairArgs, lease: LeaseMode) -> anyhow::Result<i32> {
     let config = base.clone();
     config.validate()?;
     let run_id = new_run_id();
-    let mut env = open_ledger(&config, allow_unleased)?;
+    let mut env = open_ledger(&config, lease)?;
     let recorder = RunRecorder::begin(env.ledger()?)?;
     let ledger = env.take_ledger()?;
 
@@ -1294,11 +1381,7 @@ fn repair_json(report: &RepairReport) -> String {
 /// lease — but neither downloads nor publishes. It crawls upstream once to learn
 /// what the policies still want and hands that to [`prune::prune_targets`]. A
 /// failed crawl prunes nothing.
-async fn prune_command(
-    base: &Config,
-    args: PruneArgs,
-    allow_unleased: bool,
-) -> anyhow::Result<i32> {
+async fn prune_command(base: &Config, args: PruneArgs, lease: LeaseMode) -> anyhow::Result<i32> {
     let (mut config, scope) = prepare_config(base, &args.filters)?;
     // `prune_targets` walks `config.targets`, so the selection is applied there.
     let selected: Vec<String> = prune::selected_targets(&config, &args.targets)?
@@ -1310,140 +1393,26 @@ async fn prune_command(
         .retain(|target| selected.contains(&target.name));
 
     let run_id = new_run_id();
-    let mut env = open_ledger(&config, allow_unleased)?;
-    let guard = acquire_lease(&env, &run_id, allow_unleased).await?;
+    let mut env = open_ledger(&config, lease)?;
+    let guard = acquire_lease(&env, &run_id, lease)?;
     let recorder = RunRecorder::begin(env.ledger()?)?;
     let ledger = env.take_ledger()?;
     let budget = args.limit.unwrap_or(config.retention.max_deletions);
-    let sweep_orphans = args.filters.projects.is_empty() && args.filters.versions.is_empty();
+    // A prune of a project or version subset must not touch anything else.
+    let sweep = if args.filters.projects.is_empty() && args.filters.versions.is_empty() {
+        Sweep::Orphans
+    } else {
+        Sweep::InScope
+    };
+    let apply = if args.dry_run {
+        Apply::DryRun
+    } else {
+        Apply::Live
+    };
 
     let outcome = async {
         let ctx = build_context(config, scope, ledger, run_id.clone())?;
-
-        // A dry run writes nothing at all: no `run_started`, no `run_finished`
-        // and `seq: None` into the pass, which suppresses the prune events.
-        let seq = if args.dry_run {
-            None
-        } else {
-            let seq = runner::Seq::new(1);
-            let started = Event::new(
-                run_id.clone(),
-                seq.next(),
-                Utc::now(),
-                EventKind::RunStarted,
-            )
-            .with_detail(json!({
-                "effective_policy": plan::policies_json(&ctx.scope),
-                "order": "prune",
-                "max_bytes": null,
-                "transport_order": ctx
-                    .config
-                    .transport
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>(),
-                "host": cinc_mirror::hostname(),
-            }));
-            ctx.ledger.lock().await.append(&started)?;
-            Some(seq)
-        };
-
-        // The crawl happens here, not in a helper returning the pass: the pass
-        // borrows these sets, so they have to live in the same scope.
-        let overrides = {
-            let ledger = ctx.ledger.lock().await;
-            ledger.tag_overrides()?
-        };
-        let mut candidates: BTreeMap<String, (usize, Artifact)> = BTreeMap::new();
-        // A project that lost a metadata document keeps its entry, so a prune
-        // reads it as held back and not as empty.
-        let mut skipped: BTreeMap<String, usize> = BTreeMap::new();
-        for (index, policy) in ctx.scope.policies.iter().enumerate() {
-            let crawled = crawl::crawl(&ctx.source, policy, &overrides).await?;
-            *skipped.entry(policy.project.clone()).or_insert(0) += crawled.skipped;
-            for artifact in crawled.artifacts {
-                candidates
-                    .entry(artifact.key())
-                    .or_insert((index, artifact));
-            }
-        }
-        // Two policies can map one tag onto different bytes; qualify the
-        // latecomers exactly like a mirror run, so the wanted tags match.
-        let _ = crawl::collect_tag_collisions(
-            candidates.values_mut().map(|(_, artifact)| artifact),
-            &overrides,
-        );
-
-        let projects: Vec<&str> = ctx
-            .scope
-            .policies
-            .iter()
-            .map(|policy| policy.project.as_str())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let wanted = prune::wanted(
-            &candidates
-                .values()
-                .map(|(_, artifact)| artifact)
-                .collect::<Vec<_>>(),
-        );
-        let mut crawled: BTreeMap<String, usize> = BTreeMap::new();
-        for (_, artifact) in candidates.values() {
-            *crawled.entry(artifact.project.clone()).or_insert(0) += 1;
-        }
-        let hold_back: HashSet<String> = skipped
-            .iter()
-            .filter(|(_, count)| **count > 0)
-            .map(|(project, _)| project.clone())
-            .collect();
-        let configured: HashSet<String> = ctx
-            .config
-            .projects
-            .iter()
-            .map(|policy| policy.project.clone())
-            .collect();
-
-        let report = prune::prune_targets(
-            &ctx,
-            &Pass {
-                projects: &projects,
-                wanted: &wanted,
-                crawled: &crawled,
-                hold_back: &hold_back,
-                configured: &configured,
-                sweep_orphans,
-                dry_run: args.dry_run,
-                budget,
-                seq: seq.as_ref(),
-            },
-        )
-        .await;
-
-        // A real run always closes with `run_finished`, success or partial.
-        if let Some(seq) = seq.as_ref() {
-            let outcome = if report.failed > 0 || !report.targets_skipped.is_empty() {
-                "partial"
-            } else {
-                "success"
-            };
-            let finished = Event::new(
-                run_id.clone(),
-                seq.next(),
-                Utc::now(),
-                EventKind::RunFinished,
-            )
-            .with_detail(json!({
-                "outcome": outcome,
-                "summary": {
-                    "pruned": report.pruned,
-                    "prune_failed": report.failed,
-                    "prune_deferred": report.deferred,
-                },
-            }));
-            ctx.ledger.lock().await.append(&finished)?;
-        }
-
+        let report = prune_pass(&ctx, &run_id, budget, sweep, apply).await?;
         env.restore(take_ledger(ctx));
         Ok::<PruneReport, anyhow::Error>(report)
     }
@@ -1457,8 +1426,13 @@ async fn prune_command(
         }
     };
 
-    print_prune(&report, args.dry_run, args.json);
-    if !args.dry_run {
+    let output = if args.json {
+        Output::Json
+    } else {
+        Output::Text
+    };
+    print_prune(&report, apply, output);
+    if !apply.is_dry_run() {
         recorder.finish(&env, &run_id, &format!("prune {run_id}"))?;
     }
     if let Some(guard) = guard {
@@ -1467,14 +1441,185 @@ async fn prune_command(
     Ok(report.exit_code)
 }
 
+/// Crawl the resolved scope once and prune what the policies no longer select.
+///
+/// A dry run writes nothing at all: no `run_started`, no `run_finished` and
+/// `seq: None` into the pass, which suppresses the prune events as well.
+async fn prune_pass(
+    ctx: &Ctx,
+    run_id: &str,
+    budget: usize,
+    sweep: Sweep,
+    apply: Apply,
+) -> anyhow::Result<PruneReport> {
+    let seq = prune_started(ctx, run_id, apply).await?;
+    // The crawl stays in this scope: [`Pass`] borrows the sets built from it.
+    let crawl = crawl_upstream(ctx).await?;
+
+    let projects: Vec<&str> = ctx
+        .scope
+        .policies
+        .iter()
+        .map(|policy| policy.project.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut crawled: BTreeMap<String, usize> = BTreeMap::new();
+    for artifact in crawl.candidates.values().map(|(_, artifact)| artifact) {
+        *crawled.entry(artifact.project.clone()).or_insert(0) += 1;
+    }
+    let wanted = prune::wanted(
+        &crawl
+            .candidates
+            .values()
+            .map(|(_, artifact)| artifact)
+            .collect::<Vec<_>>(),
+    );
+    let hold_back: HashSet<String> = crawl
+        .skipped
+        .iter()
+        .filter(|(_, count)| **count > 0)
+        .map(|(project, _)| project.clone())
+        .collect();
+    let configured: HashSet<String> = ctx
+        .config
+        .projects
+        .iter()
+        .map(|policy| policy.project.clone())
+        .collect();
+
+    let report = prune::prune_targets(
+        ctx,
+        &Pass {
+            projects: &projects,
+            wanted: &wanted,
+            crawled: &crawled,
+            hold_back: &hold_back,
+            configured: &configured,
+            sweep_orphans: matches!(sweep, Sweep::Orphans),
+            dry_run: apply.is_dry_run(),
+            budget,
+            seq: seq.as_ref(),
+        },
+    )
+    .await;
+
+    prune_finished(ctx, run_id, seq.as_ref(), &report).await?;
+    Ok(report)
+}
+
+/// What one crawl of the resolved scope found upstream.
+struct PruneCrawl {
+    /// Artifacts by key, with the index of the policy that selected them.
+    candidates: BTreeMap<String, (usize, Artifact)>,
+    /// Per project, how many metadata documents the crawl lost.
+    skipped: BTreeMap<String, usize>,
+}
+
+/// Crawl every policy once and qualify tag collisions exactly like a mirror run.
+async fn crawl_upstream(ctx: &Ctx) -> anyhow::Result<PruneCrawl> {
+    let overrides = {
+        let ledger = ctx.ledger.lock().await;
+        ledger.tag_overrides()?
+    };
+    let mut candidates: BTreeMap<String, (usize, Artifact)> = BTreeMap::new();
+    // A project that lost a metadata document keeps its entry, so a prune reads
+    // it as held back and not as empty.
+    let mut skipped: BTreeMap<String, usize> = BTreeMap::new();
+    for (index, policy) in ctx.scope.policies.iter().enumerate() {
+        let crawled = crawl::crawl(&ctx.source, policy, &overrides).await?;
+        *skipped.entry(policy.project.clone()).or_insert(0) += crawled.skipped;
+        for artifact in crawled.artifacts {
+            candidates
+                .entry(artifact.key())
+                .or_insert((index, artifact));
+        }
+    }
+    // Two policies can map one tag onto different bytes; qualify the latecomers
+    // exactly like a mirror run, so the wanted tags match.
+    let _ = crawl::collect_tag_collisions(
+        candidates.values_mut().map(|(_, artifact)| artifact),
+        &overrides,
+    );
+    Ok(PruneCrawl {
+        candidates,
+        skipped,
+    })
+}
+
+/// Append `run_started` for a real pass; a dry run records nothing.
+async fn prune_started(
+    ctx: &Ctx,
+    run_id: &str,
+    apply: Apply,
+) -> anyhow::Result<Option<runner::Seq>> {
+    if apply.is_dry_run() {
+        return Ok(None);
+    }
+    let seq = runner::Seq::new(1);
+    let started = Event::new(
+        run_id.to_string(),
+        seq.next(),
+        Utc::now(),
+        EventKind::RunStarted,
+    )
+    .with_detail(json!({
+        "effective_policy": plan::policies_json(&ctx.scope),
+        "order": "prune",
+        "max_bytes": null,
+        "transport_order": ctx
+            .config
+            .transport
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        "host": cinc_mirror::hostname(),
+    }));
+    ctx.ledger.lock().await.append(&started)?;
+    Ok(Some(seq))
+}
+
+/// Close a real pass with `run_finished`: success or partial, never nothing.
+async fn prune_finished(
+    ctx: &Ctx,
+    run_id: &str,
+    seq: Option<&runner::Seq>,
+    report: &PruneReport,
+) -> anyhow::Result<()> {
+    let Some(seq) = seq else {
+        return Ok(());
+    };
+    let outcome = if report.failed > 0 || !report.targets_skipped.is_empty() {
+        "partial"
+    } else {
+        "success"
+    };
+    let finished = Event::new(
+        run_id.to_string(),
+        seq.next(),
+        Utc::now(),
+        EventKind::RunFinished,
+    )
+    .with_detail(json!({
+        "outcome": outcome,
+        "summary": {
+            "pruned": report.pruned,
+            "prune_failed": report.failed,
+            "prune_deferred": report.deferred,
+        },
+    }));
+    ctx.ledger.lock().await.append(&finished)?;
+    Ok(())
+}
+
 /// Print a prune report as JSON or as the text summary.
 ///
 /// A dry run lists what it would delete first; on a dry run `pruned` counts the
 /// same lines, so the closing line needs no second source. The JSON carries the
 /// same list under `references`, because a dry run is exactly where a machine
 /// reader has nothing else to go by.
-fn print_prune(report: &PruneReport, dry_run: bool, json: bool) {
-    if json {
+fn print_prune(report: &PruneReport, apply: Apply, output: Output) {
+    if matches!(output, Output::Json) {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
@@ -1505,7 +1650,7 @@ fn print_prune(report: &PruneReport, dry_run: bool, json: bool) {
     if !report.targets_skipped.is_empty() {
         println!("skipped targets: {}", report.targets_skipped.join(", "));
     }
-    if dry_run {
+    if apply.is_dry_run() {
         println!("dry run: {} reference(s) would be deleted", report.pruned);
     }
 }
@@ -1517,12 +1662,12 @@ fn print_prune(report: &PruneReport, dry_run: bool, json: bool) {
 async fn incidents_command(
     config: &Config,
     action: IncidentsCommand,
-    allow_unleased: bool,
+    lease: LeaseMode,
 ) -> anyhow::Result<i32> {
     config.validate()?;
     match action {
         IncidentsCommand::List { json } => {
-            let env = open_ledger(config, allow_unleased)?;
+            let env = open_ledger(config, lease)?;
             let incidents = incident::list(env.ledger()?)?;
             let open = incidents
                 .iter()
@@ -1554,7 +1699,7 @@ async fn incidents_command(
             Ok(if open > 0 { EXIT_INCIDENTS } else { EXIT_OK })
         }
         IncidentsCommand::Show { id } => {
-            let env = open_ledger(config, allow_unleased)?;
+            let env = open_ledger(config, lease)?;
             let found = incident::show(env.ledger()?, &id)?;
             println!(
                 "{}",
@@ -1569,10 +1714,10 @@ async fn incidents_command(
             note,
         } => {
             let run_id = new_run_id();
-            let mut env = open_ledger(config, allow_unleased)?;
+            let mut env = open_ledger(config, lease)?;
             // An acknowledgement appends events and pushes a run file, so it
             // serialises against mirror and backfill writers like they do.
-            let guard = acquire_lease(&env, &run_id, allow_unleased).await?;
+            let guard = acquire_lease(&env, &run_id, lease)?;
 
             let recorder = RunRecorder::begin(env.ledger()?)?;
             let outcome = async {
@@ -1583,7 +1728,11 @@ async fn incidents_command(
                     config,
                     &id,
                     note.as_deref(),
-                    republish,
+                    if republish {
+                        incident::Republish::Replace
+                    } else {
+                        incident::Republish::Skip
+                    },
                 )
                 .await?;
                 Ok::<(), anyhow::Error>(())
@@ -1628,105 +1777,21 @@ fn incident_json(incident: &Incident) -> serde_json::Value {
 async fn ledger_command(
     config: &Config,
     action: LedgerCommand,
-    allow_unleased: bool,
+    lease: LeaseMode,
 ) -> anyhow::Result<i32> {
     config.validate()?;
     match action {
-        LedgerCommand::Bootstrap => {
-            let run_id = new_run_id();
-            let mut env = open_ledger(config, allow_unleased)?;
-            let guard = acquire_lease(&env, &run_id, allow_unleased).await?;
-            let scope = config.resolve(&ScopeArgs::default())?;
-            let recorder = RunRecorder::begin(env.ledger()?)?;
-            let ledger = env.take_ledger()?;
-
-            let outcome = async {
-                let ctx = build_context(config.clone(), scope, ledger, run_id.clone())?;
-                let report = cinc_mirror::bootstrap::run(&ctx).await?;
-                env.restore(take_ledger(ctx));
-                Ok::<cinc_mirror::BootstrapReport, anyhow::Error>(report)
-            }
-            .await;
-
-            let report = match outcome {
-                Ok(report) => report,
-                Err(error) => {
-                    recorder.finish_or_warn(
-                        &mut env,
-                        &run_id,
-                        &format!("bootstrap {run_id} (incomplete)"),
-                    );
-                    return Err(error);
-                }
-            };
-
-            println!("{report}");
-            recorder.finish(&env, &run_id, &format!("bootstrap {run_id}"))?;
-            if let Some(guard) = guard {
-                guard.release().await;
-            }
-            Ok(if report.conflicts > 0 {
-                EXIT_INCIDENTS
-            } else {
-                EXIT_OK
-            })
-        }
+        LedgerCommand::Bootstrap => ledger_bootstrap(config, lease).await,
         LedgerCommand::Pull => {
-            let env = open_ledger(config, allow_unleased)?;
+            let env = open_ledger(config, lease)?;
             println!("ledger: {} event(s) loaded", env.ledger()?.event_count()?);
             Ok(EXIT_OK)
         }
-        LedgerCommand::Push => {
-            let run_id = new_run_id();
-            let env = open_ledger(config, allow_unleased)?;
-            let guard = acquire_lease(&env, &run_id, allow_unleased).await?;
-            let store = env.require_store()?;
-            let runs = store.workdir().join(RUNS_DIR);
-            if !runs.is_dir() {
-                println!("ledger: no run files to push");
-                if let Some(guard) = guard {
-                    guard.release().await;
-                }
-                return Ok(EXIT_OK);
-            }
-            store
-                .commit_and_push(&runs, "ledger: push pending run files")
-                .map_err(|source| PushFailure {
-                    path: runs.clone(),
-                    source,
-                })?;
-            println!("ledger: pushed");
-            if let Some(guard) = guard {
-                guard.release().await;
-            }
-            Ok(EXIT_OK)
-        }
-        LedgerCommand::Compact => {
-            let run_id = new_run_id();
-            let env = open_ledger(config, allow_unleased)?;
-            let guard = acquire_lease(&env, &run_id, allow_unleased).await?;
-            let store = env.require_store()?;
-            let path = store.compact(env.ledger()?)?;
-            println!("ledger: wrote {}", path.display());
-            if let Some(guard) = guard {
-                guard.release().await;
-            }
-            Ok(EXIT_OK)
-        }
-        LedgerCommand::Gc => {
-            let run_id = new_run_id();
-            let env = open_ledger(config, allow_unleased)?;
-            let guard = acquire_lease(&env, &run_id, allow_unleased).await?;
-            let store = env.require_store()?;
-            let removed = store.gc()?;
-            println!("ledger: removed {} covered run file(s)", removed.len());
-            if let Some(guard) = guard {
-                guard.release().await;
-            }
-            Ok(EXIT_OK)
-        }
+        LedgerCommand::Push => ledger_push(config, lease).await,
+        LedgerCommand::Compact => ledger_compact(config, lease).await,
+        LedgerCommand::Gc => ledger_gc(config, lease).await,
         LedgerCommand::Export => {
-            let env = open_ledger(config, allow_unleased)?;
+            let env = open_ledger(config, lease)?;
             for event in env.ledger()?.events()? {
                 match serde_json::to_string(&event) {
                     Ok(line) => println!("{line}"),
@@ -1736,4 +1801,100 @@ async fn ledger_command(
             Ok(EXIT_OK)
         }
     }
+}
+
+/// Seed a fresh ledger from the targets' current contents.
+async fn ledger_bootstrap(config: &Config, lease: LeaseMode) -> anyhow::Result<i32> {
+    let run_id = new_run_id();
+    let mut env = open_ledger(config, lease)?;
+    let guard = acquire_lease(&env, &run_id, lease)?;
+    let scope = config.resolve(&ScopeArgs::default())?;
+    let recorder = RunRecorder::begin(env.ledger()?)?;
+    let ledger = env.take_ledger()?;
+
+    let outcome = async {
+        let ctx = build_context(config.clone(), scope, ledger, run_id.clone())?;
+        let report = cinc_mirror::bootstrap::run(&ctx).await?;
+        env.restore(take_ledger(ctx));
+        Ok::<cinc_mirror::BootstrapReport, anyhow::Error>(report)
+    }
+    .await;
+
+    let report = match outcome {
+        Ok(report) => report,
+        Err(error) => {
+            recorder.finish_or_warn(
+                &mut env,
+                &run_id,
+                &format!("bootstrap {run_id} (incomplete)"),
+            );
+            return Err(error);
+        }
+    };
+
+    println!("{report}");
+    recorder.finish(&env, &run_id, &format!("bootstrap {run_id}"))?;
+    if let Some(guard) = guard {
+        guard.release().await;
+    }
+    Ok(if report.conflicts > 0 {
+        EXIT_INCIDENTS
+    } else {
+        EXIT_OK
+    })
+}
+
+/// Commit and push run files an earlier attempt left behind.
+async fn ledger_push(config: &Config, lease: LeaseMode) -> anyhow::Result<i32> {
+    let run_id = new_run_id();
+    let env = open_ledger(config, lease)?;
+    let guard = acquire_lease(&env, &run_id, lease)?;
+    let store = env.require_store()?;
+    let runs = store.workdir().join(RUNS_DIR);
+    if !runs.is_dir() {
+        println!("ledger: no run files to push");
+        if let Some(guard) = guard {
+            guard.release().await;
+        }
+        return Ok(EXIT_OK);
+    }
+    store
+        .commit_and_push(&runs, "ledger: push pending run files")
+        .map_err(|source| PushFailure {
+            path: runs.clone(),
+            source,
+        })?;
+    println!("ledger: pushed");
+    if let Some(guard) = guard {
+        guard.release().await;
+    }
+    Ok(EXIT_OK)
+}
+
+/// Fold the event files into one compacted file.
+async fn ledger_compact(config: &Config, lease: LeaseMode) -> anyhow::Result<i32> {
+    let run_id = new_run_id();
+    let env = open_ledger(config, lease)?;
+    let guard = acquire_lease(&env, &run_id, lease)?;
+    let store = env.require_store()?;
+    let path = store.compact(env.ledger()?)?;
+    println!("ledger: wrote {}", path.display());
+    if let Some(guard) = guard {
+        guard.release().await;
+    }
+    Ok(EXIT_OK)
+}
+
+/// Delete run files the compacted ledger already covers.
+async fn ledger_gc(config: &Config, lease: LeaseMode) -> anyhow::Result<i32> {
+    let run_id = new_run_id();
+    let env = open_ledger(config, lease)?;
+    let guard = acquire_lease(&env, &run_id, lease)?;
+    let store = env.require_store()?;
+    let removed = store.gc()?;
+    println!("ledger: removed {} covered run file(s)", removed.len());
+    if let Some(guard) = guard {
+        guard.release().await;
+    }
+    Ok(EXIT_OK)
 }

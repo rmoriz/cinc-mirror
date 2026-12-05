@@ -29,7 +29,7 @@ use crate::artifact::{Artifact, ARTIFACT_TYPE};
 use crate::config::{Config, TargetConfig};
 use crate::oci::{package_layer_digest, OciError, Registry, MANIFEST_MEDIA_TYPE};
 
-use super::{PutOutcome, Target, TargetError};
+use super::{PutOutcome, Replace, Target, TargetError};
 
 /// Media type of the empty config document.
 const EMPTY_CONFIG_MEDIA_TYPE: &str = "application/vnd.oci.empty.v1+json";
@@ -95,7 +95,7 @@ impl OciTarget {
     }
 
     /// Tag the artifact is published under.
-    fn reference(&self, artifact: &Artifact) -> String {
+    fn reference(artifact: &Artifact) -> String {
         if artifact.superseded {
             artifact.superseded_tag()
         } else {
@@ -133,18 +133,18 @@ impl OciTarget {
 
     /// Write the manifest for `artifact`.
     ///
-    /// `allow_replace` is the acknowledged-republish switch: with it the
-    /// manifest overwrites a canonical tag that currently names different
-    /// package bytes. Ordinary [`Target::put`] passes `false`, so a conflict is
-    /// reported before any blob is uploaded.
+    /// `replace` is the acknowledged-republish switch: with it the manifest
+    /// overwrites a canonical tag that currently names different package
+    /// bytes. Ordinary [`Target::put`] passes [`Replace::Forbid`], so a
+    /// conflict is reported before any blob is uploaded.
     async fn publish(
         &self,
         artifact: &Artifact,
         package: &Path,
-        allow_replace: bool,
+        replace: Replace,
     ) -> Result<PutOutcome, TargetError> {
         let repo = self.repo(artifact);
-        let reference = self.reference(artifact);
+        let reference = Self::reference(artifact);
         let incoming = package_digest(artifact);
 
         if let Some(existing) = self
@@ -158,7 +158,7 @@ impl OciTarget {
                 let (_, manifest_digest) = self.registry.get_manifest(&repo, &reference).await?;
                 return Ok(self.outcome(&repo, &reference, manifest_digest));
             }
-            if !allow_replace {
+            if replace == Replace::Forbid {
                 return Err(TargetError::TagConflict {
                     tag: reference,
                     existing,
@@ -215,7 +215,7 @@ impl Target for OciTarget {
 
     async fn exists(&self, artifact: &Artifact) -> Result<Option<String>, TargetError> {
         let repo = self.repo(artifact);
-        let reference = self.reference(artifact);
+        let reference = Self::reference(artifact);
         Ok(self
             .registry
             .package_digest_for_tag(&repo, &reference)
@@ -223,7 +223,7 @@ impl Target for OciTarget {
     }
 
     async fn put(&self, artifact: &Artifact, package: &Path) -> Result<PutOutcome, TargetError> {
-        self.publish(artifact, package, false).await
+        self.publish(artifact, package, Replace::Forbid).await
     }
 
     async fn republish(
@@ -235,12 +235,12 @@ impl Target for OciTarget {
         // the caller still carries the superseded flag from the detection run.
         let mut canonical = artifact.clone();
         canonical.superseded = false;
-        self.publish(&canonical, package, true).await
+        self.publish(&canonical, package, Replace::Allow).await
     }
 
     async fn verify(&self, artifact: &Artifact) -> Result<(), TargetError> {
         let repo = self.repo(artifact);
-        let reference = self.reference(artifact);
+        let reference = Self::reference(artifact);
 
         let (manifest, _) = match self.registry.get_manifest(&repo, &reference).await {
             Ok(value) => value,

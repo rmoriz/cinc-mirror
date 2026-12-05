@@ -23,7 +23,9 @@ use sha2::{Digest, Sha256};
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn lock_env() -> MutexGuard<'static, ()> {
-    ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner())
+    ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Sets an environment variable and restores the previous value on drop.
@@ -116,7 +118,10 @@ async fn anonymous_pull_uses_token_endpoint() {
 #[tokio::test]
 // The guard serialises the whole test, including its awaits: the environment is
 // process-wide and several tests change it.
-#[allow(clippy::await_holding_lock)]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "the env guard must stay held across the awaits to serialise process-wide env"
+)]
 async fn docker_config_credentials_are_used() {
     let _guard = lock_env();
     let mock = MockRegistry::start(MockAuth::BearerWithBasic {
@@ -210,7 +215,7 @@ async fn upload_streams_without_buffering_whole_file() {
     let registry = registry_for(&mock, OciAuth::Anonymous);
 
     let bytes: Vec<u8> = (0..10 * 1024 * 1024)
-        .map(|index| (index % 251) as u8)
+        .map(|index| u8::try_from(index % 251).expect("pattern byte stays in range"))
         .collect();
     let digest = sha256_digest(&bytes);
     let (_dir, path) = write_layer(&bytes);
@@ -278,7 +283,7 @@ async fn a_stalled_patch_times_out_instead_of_hanging() {
     .with_retry_base(Duration::ZERO);
 
     let bytes: Vec<u8> = (0..8 * 1024 * 1024)
-        .map(|index| (index % 251) as u8)
+        .map(|index| u8::try_from(index % 251).expect("pattern byte stays in range"))
         .collect();
     let digest = sha256_digest(&bytes);
     let (_dir, path) = write_layer(&bytes);
@@ -329,7 +334,7 @@ async fn a_stalled_patch_response_body_hits_the_idle_read_timeout() {
     .with_retry_base(Duration::ZERO);
 
     let bytes: Vec<u8> = (0..4 * 1024 * 1024)
-        .map(|index| (index % 251) as u8)
+        .map(|index| u8::try_from(index % 251).expect("pattern byte stays in range"))
         .collect();
     let digest = sha256_digest(&bytes);
     let (_dir, path) = write_layer(&bytes);
@@ -670,7 +675,10 @@ async fn probe_fetches_push_pull_token_without_writing() {
 
 #[tokio::test]
 // See `docker_config_credentials_are_used` for why the guard is held across awaits.
-#[allow(clippy::await_holding_lock)]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "the env guard must stay held across the awaits to serialise process-wide env"
+)]
 async fn credential_helpers_are_a_typed_error() {
     let _guard = lock_env();
     let mock = MockRegistry::start(MockAuth::Bearer).await;

@@ -42,7 +42,7 @@ fn expected_for(body: &[u8]) -> ExpectedHashes {
         sha512: None,
         sha1: None,
         md5: None,
-        size: Some(body.len() as u64),
+        size: Some(u64::try_from(body.len()).expect("size fits in u64")),
     }
 }
 
@@ -99,6 +99,18 @@ fn source_with(transports: Vec<Arc<dyn PayloadTransport>>, retry: RetryPolicy) -
     )
     .with_payload_transports(transports)
     .with_retry_policy(retry)
+}
+
+/// One rung of the ladder, erased to the trait object the source stores.
+///
+/// Written out so a call site can keep `Arc::clone(&transport)` visible and
+/// still put the rung into a `Vec<Arc<dyn PayloadTransport>>` next to a rung of
+/// a different transport type.
+fn erased<T>(transport: Arc<T>) -> Arc<dyn PayloadTransport>
+where
+    T: PayloadTransport + 'static,
+{
+    transport
 }
 
 type Behaviour = Box<dyn Fn(usize, &Path, u64) -> Result<u64, TransportError> + Send + Sync>;
@@ -160,7 +172,7 @@ fn serving(kind: TransportKind, body: &'static [u8]) -> Arc<FakeTransport> {
             .expect("offset")
             .min(body.len());
         append(dest, &body[start..]).map_err(local)?;
-        Ok((body.len() - start) as u64)
+        Ok(u64::try_from(body.len() - start).expect("served length fits in u64"))
     })
 }
 
@@ -259,7 +271,10 @@ async fn resumes_http_download_from_partial_size() {
         .expect("resume must succeed");
 
     assert_eq!(outcome.transport, TransportKind::Https);
-    assert_eq!(outcome.resumed_from, prefix as u64);
+    assert_eq!(
+        outcome.resumed_from,
+        u64::try_from(prefix).expect("prefix fits in u64")
+    );
     assert_eq!(outcome.hashes.sha256, sha256_of(body));
     assert_eq!(std::fs::read(&dest).expect("payload"), full);
 
@@ -404,7 +419,7 @@ const FTP_PACKAGE: &str = "stable/cinc/19.4.46/debian/13/cinc_19.4.46-1_amd64.de
 #[tokio::test]
 async fn ftp_roundtrip_matches_bytes_and_hash() {
     let body: Vec<u8> = (0..64 * 1024 + 17)
-        .map(|index| (index % 251) as u8)
+        .map(|index| u8::try_from(index % 251).expect("pattern byte stays in range"))
         .collect();
     let root = tempfile::tempdir().expect("temp dir");
     let dir = root
@@ -422,7 +437,10 @@ async fn ftp_roundtrip_matches_bytes_and_hash() {
         .await
         .expect("ftp download");
 
-    assert_eq!(written, body.len() as u64);
+    assert_eq!(
+        written,
+        u64::try_from(body.len()).expect("body length fits in u64")
+    );
     assert_eq!(std::fs::read(&dest).expect("payload"), body);
     assert_eq!(
         hash_reader(std::fs::File::open(&dest).expect("open")).expect("hash"),
@@ -433,7 +451,7 @@ async fn ftp_roundtrip_matches_bytes_and_hash() {
 #[tokio::test]
 async fn ftp_resumes_from_the_partial_offset() {
     let body: Vec<u8> = (0..32 * 1024 + 5)
-        .map(|index| (index % 249) as u8)
+        .map(|index| u8::try_from(index % 249).expect("pattern byte stays in range"))
         .collect();
     let root = tempfile::tempdir().expect("temp dir");
     let dir = root
@@ -445,14 +463,18 @@ async fn ftp_resumes_from_the_partial_offset() {
     let server = support::start_ftp(root.path().to_path_buf()).await;
     let transport = FtpTransport::new("127.0.0.1", server.port, "pub/cinc/files");
     let resume_from = 20_000;
-    let (_out_dir, dest) = temp_file(&body[..resume_from as usize]);
+    let prefix = usize::try_from(resume_from).expect("offset fits in usize");
+    let (_out_dir, dest) = temp_file(&body[..prefix]);
 
     let written = transport
         .fetch(FTP_PACKAGE, &dest, resume_from)
         .await
         .expect("ftp resume");
 
-    assert_eq!(written, body.len() as u64 - resume_from);
+    assert_eq!(
+        written,
+        u64::try_from(body.len()).expect("body length fits in u64") - resume_from
+    );
     assert_eq!(
         std::fs::read(&dest).expect("payload"),
         body,
@@ -491,10 +513,13 @@ async fn restart_when_partial_hash_differs_after_completion() {
     let second = serving(TransportKind::Ftps, right);
     let (_dir, dest) = empty_dest();
 
-    let outcome = source_with(vec![first.clone(), second.clone()], no_retry())
-        .download(REMOTE, &dest, &expected_for(right))
-        .await
-        .expect("a later rung with the right bytes must win");
+    let outcome = source_with(
+        vec![erased(Arc::clone(&first)), erased(Arc::clone(&second))],
+        no_retry(),
+    )
+    .download(REMOTE, &dest, &expected_for(right))
+    .await
+    .expect("a later rung with the right bytes must win");
 
     assert_eq!(first.calls(), 1, "a corrupt completion is not retried");
     assert_eq!(second.calls(), 1, "the next rung must be tried");
@@ -513,10 +538,13 @@ async fn a_corrupt_rung_outranks_a_later_transport_failure() {
     });
     let (_dir, dest) = empty_dest();
 
-    let error = source_with(vec![corrupt.clone(), failing.clone()], no_retry())
-        .download(REMOTE, &dest, &expected_for(promised))
-        .await
-        .expect_err("no rung verified the bytes");
+    let error = source_with(
+        vec![erased(Arc::clone(&corrupt)), erased(Arc::clone(&failing))],
+        no_retry(),
+    )
+    .download(REMOTE, &dest, &expected_for(promised))
+    .await
+    .expect_err("no rung verified the bytes");
 
     match error {
         DownloadError::Corrupt { expected, observed } => {
@@ -548,11 +576,11 @@ async fn retries_resume_from_the_bytes_already_on_disk() {
             .expect("offset")
             .min(body.len());
         append(dest, &body[start..]).map_err(local)?;
-        Ok((body.len() - start) as u64)
+        Ok(u64::try_from(body.len() - start).expect("served length fits in u64"))
     });
     let (_dir, dest) = empty_dest();
 
-    let outcome = source_with(vec![rung.clone()], no_retry())
+    let outcome = source_with(vec![erased(Arc::clone(&rung))], no_retry())
         .download(REMOTE, &dest, &expected_for(body))
         .await
         .expect("the retry must finish the file");
@@ -578,7 +606,7 @@ async fn falls_back_to_next_transport_on_5xx() {
     ));
     let (_dir, dest) = empty_dest();
 
-    let outcome = source_with(vec![first, second.clone()], no_retry())
+    let outcome = source_with(vec![first, erased(Arc::clone(&second))], no_retry())
         .download(REMOTE, &dest, &expected_for(body))
         .await
         .expect("the second rung must finish the download");
@@ -619,10 +647,13 @@ async fn auth_and_404_do_not_advance_transport() {
         let second = serving(TransportKind::Https, b"must not be fetched");
         let (_dir, dest) = empty_dest();
 
-        let error = source_with(vec![first.clone(), second.clone()], no_retry())
-            .download(REMOTE, &dest, &expected_for(b"must not be fetched"))
-            .await
-            .expect_err("a fatal status ends the ladder");
+        let error = source_with(
+            vec![erased(Arc::clone(&first)), erased(Arc::clone(&second))],
+            no_retry(),
+        )
+        .download(REMOTE, &dest, &expected_for(b"must not be fetched"))
+        .await
+        .expect_err("a fatal status ends the ladder");
 
         assert!(matches!(error, DownloadError::Rejected { .. }), "{reason}");
         assert_eq!(first.calls(), 1, "a fatal status must not be retried");
@@ -655,7 +686,7 @@ async fn exhausted_ladder_reports_last_error_and_observed_hash() {
     let (_dir, dest) = empty_dest();
 
     let error = source_with(
-        vec![first.clone(), second.clone()],
+        vec![erased(Arc::clone(&first)), erased(Arc::clone(&second))],
         RetryPolicy::new(2, Duration::ZERO),
     )
     .download(REMOTE, &dest, &expected_for(b"what the metadata promised"))

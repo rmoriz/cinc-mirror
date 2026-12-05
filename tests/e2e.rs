@@ -71,11 +71,12 @@ impl Spec {
 }
 
 fn listing(entries: impl IntoIterator<Item = String>) -> String {
+    use std::fmt::Write as _;
+
     let mut body = String::from("<html><body><table>");
     for entry in entries {
-        body.push_str(&format!(
-            r#"<tr><td><a href="{entry}">{entry}</a></td></tr>"#
-        ));
+        write!(body, r#"<tr><td><a href="{entry}">{entry}</a></td></tr>"#)
+            .expect("writing into a String cannot fail");
     }
     body.push_str("</table></body></html>");
     body
@@ -228,7 +229,7 @@ impl PayloadTransport for CountingPayload {
                 source,
             }
         })?;
-        Ok((body.len() - start) as u64)
+        Ok(u64::try_from(body.len() - start).expect("served length fits in u64"))
     }
 }
 
@@ -243,7 +244,11 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn artifact(&self, spec: &Spec) -> Artifact {
+    /// Build the artifact a spec describes, exactly as the crawl would.
+    ///
+    /// The spec is the only input, so this is an associated function rather
+    /// than a method on a fixture.
+    fn artifact(spec: &Spec) -> Artifact {
         package_artifact(&spec.body, &spec.version)
     }
 
@@ -286,8 +291,9 @@ async fn fixture() -> Fixture {
         calls: AtomicUsize::new(0),
         failing: Mutex::new(HashSet::new()),
     });
+    let transport = Arc::clone(&payload);
     let source = Source::with_fetcher(Arc::new(upstream), Url::parse(BASE).expect("base url"))
-        .with_payload_transports(vec![Arc::clone(&payload) as Arc<dyn PayloadTransport>])
+        .with_payload_transports(vec![transport])
         .with_retry_policy(cinc_mirror::source::transport::RetryPolicy::new(
             1,
             Duration::ZERO,
@@ -354,9 +360,9 @@ async fn fixture() -> Fixture {
         .expect("run git init --bare");
     assert!(status.success(), "git init --bare failed");
     let store = LedgerStore::new(
-        state.path().join("ledger-repo"),
-        format!("file://{}", remote.display()),
-        LEDGER_BRANCH.to_string(),
+        &state.path().join("ledger-repo"),
+        &format!("file://{}", remote.display()),
+        LEDGER_BRANCH,
     );
     store.sync().expect("sync the fresh ledger remote");
 
@@ -417,7 +423,7 @@ async fn e2e_mirror_then_noop_then_repair() {
     assert_eq!(fixture.mock.manifest_put_count(), 2);
 
     // Break exactly one target: the rsync publication disappears entirely.
-    let broken = fixture.artifact(&fixture.specs[0]);
+    let broken = Fixture::artifact(&fixture.specs[0]);
     let package = fixture.rsync_root.join(broken.rsync_relpath());
     assert!(package.is_file(), "run 1 published {}", package.display());
     std::fs::remove_dir_all(package.parent().expect("published directory"))
@@ -503,7 +509,7 @@ async fn e2e_prune_removes_a_stale_publication_a_denied_prune_exits_two() {
         "the stale reference is gone"
     );
     for spec in &fixture.specs {
-        let artifact = fixture.artifact(spec);
+        let artifact = Fixture::artifact(spec);
         assert!(
             fixture.mock.manifest(&repo, &artifact.tag()).is_some(),
             "the wanted tag {} survives",
@@ -518,11 +524,7 @@ async fn e2e_prune_removes_a_stale_publication_a_denied_prune_exits_two() {
         .store_manifest(&repo, "19.4.1", b"the package bytes of 19.4.1");
     fixture.mock.deny_deletes(&repo);
 
-    let artifacts: Vec<Artifact> = fixture
-        .specs
-        .iter()
-        .map(|spec| fixture.artifact(spec))
-        .collect();
+    let artifacts: Vec<Artifact> = fixture.specs.iter().map(Fixture::artifact).collect();
     let wanted = prune::wanted(&artifacts.iter().collect::<Vec<_>>());
     let crawled = BTreeMap::from([(common::mirror::PROJECT.to_string(), artifacts.len())]);
     let hold_back: HashSet<String> = HashSet::new();
@@ -597,12 +599,25 @@ auth = "anonymous"
     (state, config)
 }
 
+/// How `prune_binary` treats the GHCR credential variables.
+///
+/// The decision is named because a bare `true` at the call site would not say
+/// which way the credentials point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Credentials {
+    /// Export `GHCR_TOKEN`, so the target is eligible.
+    Present,
+    /// Remove every credential variable, so the target is ineligible.
+    Absent,
+}
+
 /// Invoke the built binary on `config` and return its output.
 ///
 /// The mock needs the runtime, so the tests use the multi-thread flavour: the
-/// blocking `output()` must not stop the only worker. Without `token` both
-/// credential variables are removed, so the target is ineligible.
-fn prune_binary(config: &Path, extra: &[&str], token: bool) -> std::process::Output {
+/// blocking `output()` must not stop the only worker. With
+/// [`Credentials::Absent`] every credential variable is removed, so the target
+/// is ineligible.
+fn prune_binary(config: &Path, extra: &[&str], credentials: Credentials) -> std::process::Output {
     let mut command = Binary::new(env!("CARGO_BIN_EXE_cinc-mirror"));
     command
         .arg("--config")
@@ -610,7 +625,7 @@ fn prune_binary(config: &Path, extra: &[&str], token: bool) -> std::process::Out
         .arg("--allow-unleased")
         .arg("prune")
         .args(extra);
-    if token {
+    if credentials == Credentials::Present {
         command.env("GHCR_TOKEN", "ghcr-e2e-token");
     } else {
         command
@@ -629,7 +644,7 @@ async fn e2e_binary_prune_reports_a_denied_delete_and_exits_two() {
     mock.fail_deletes_with(403);
     let (state, config) = prune_layout(mock.base_url());
 
-    let output = prune_binary(&config, &[], true);
+    let output = prune_binary(&config, &[], Credentials::Present);
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -645,7 +660,7 @@ async fn e2e_binary_prune_reports_a_denied_delete_and_exits_two() {
         2,
         "a denied prune keeps both versions alive"
     );
-    assert!(mock.deleted().is_empty());
+    assert_eq!(mock.deleted(), Vec::<u64>::new());
 
     // The run is committed and closed, so a denial is visible afterwards. A
     // denied delete appends no per-reference event; the summary carries it.
@@ -669,7 +684,7 @@ async fn e2e_binary_prune_dry_run_plans_and_writes_no_event() {
     mock.seed_version("mirror/cinc", &["19.4.45"], Utc::now());
     let (state, config) = prune_layout(mock.base_url());
 
-    let output = prune_binary(&config, &["--dry-run"], true);
+    let output = prune_binary(&config, &["--dry-run"], Credentials::Present);
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -709,7 +724,7 @@ async fn e2e_binary_prune_dry_run_json_carries_the_plan() {
     mock.seed_version("mirror/cinc", &["19.4.45"], Utc::now());
     let (_state, config) = prune_layout(mock.base_url());
 
-    let output = prune_binary(&config, &["--dry-run", "--json"], true);
+    let output = prune_binary(&config, &["--dry-run", "--json"], Credentials::Present);
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     assert_eq!(output.status.code(), Some(0), "{stdout}");
@@ -717,7 +732,10 @@ async fn e2e_binary_prune_dry_run_json_carries_the_plan() {
     assert_eq!(report["pruned"], json!(2), "{stdout}");
     let references = report["references"].as_array().expect("the reference list");
     assert_eq!(references.len(), 2, "{stdout}");
-    assert!(references.len() as u64 == report["pruned"].as_u64().unwrap_or(0));
+    assert_eq!(
+        u64::try_from(references.len()).expect("reference count fits in u64"),
+        report["pruned"].as_u64().unwrap_or(0)
+    );
     assert!(
         references.iter().all(|line| line
             .as_str()
@@ -732,7 +750,7 @@ async fn e2e_binary_prune_without_a_token_stays_green_and_prunes_nothing() {
     mock.seed_version("mirror/cinc", &["19.4.46"], Utc::now());
     let (_state, config) = prune_layout(mock.base_url());
 
-    let output = prune_binary(&config, &[], false);
+    let output = prune_binary(&config, &[], Credentials::Absent);
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -748,15 +766,15 @@ async fn e2e_binary_prune_without_a_token_stays_green_and_prunes_nothing() {
         ),
         "{stderr}"
     );
-    assert!(mock.versions_for("mirror/cinc").len() == 1);
+    assert_eq!(mock.versions_for("mirror/cinc").len(), 1);
 }
 
 #[tokio::test]
 async fn e2e_backfill_cursor_rotates_a_capped_queue() {
     let mut fixture = fixture().await;
     // Version descending: 19.4.47 is first, 19.4.46 second.
-    let first_processed = fixture.artifact(&fixture.specs[1]);
-    let second_processed = fixture.artifact(&fixture.specs[0]);
+    let first_processed = Fixture::artifact(&fixture.specs[1]);
+    let second_processed = Fixture::artifact(&fixture.specs[0]);
     let fingerprint = "policy-fingerprint-e2e";
 
     // Make the newest artifact undownloadable so it stays in the queue; that is

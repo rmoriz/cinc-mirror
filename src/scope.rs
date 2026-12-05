@@ -48,35 +48,34 @@ pub struct ScopeArgs {
 /// version on any platform.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlatformVersion {
+    /// Platform the entry is restricted to; `None` matches every platform.
     pub platform: Option<String>,
+    /// The platform version a match must equal exactly.
     pub version: String,
 }
 
 impl PlatformVersion {
     fn parse(value: &str) -> Result<Self, ScopeError> {
-        match value.split_once('/') {
-            Some((platform, version)) => {
-                if platform.is_empty() || version.is_empty() || version.contains('/') {
-                    return Err(ScopeError::InvalidPlatformVersion {
-                        value: value.to_string(),
-                    });
-                }
-                Ok(Self {
-                    platform: Some(platform.to_string()),
-                    version: version.to_string(),
-                })
+        if let Some((platform, version)) = value.split_once('/') {
+            if platform.is_empty() || version.is_empty() || version.contains('/') {
+                return Err(ScopeError::InvalidPlatformVersion {
+                    value: value.to_string(),
+                });
             }
-            None => {
-                if value.is_empty() {
-                    return Err(ScopeError::InvalidPlatformVersion {
-                        value: value.to_string(),
-                    });
-                }
-                Ok(Self {
-                    platform: None,
-                    version: value.to_string(),
-                })
+            Ok(Self {
+                platform: Some(platform.to_string()),
+                version: version.to_string(),
+            })
+        } else {
+            if value.is_empty() {
+                return Err(ScopeError::InvalidPlatformVersion {
+                    value: value.to_string(),
+                });
             }
+            Ok(Self {
+                platform: None,
+                version: value.to_string(),
+            })
         }
     }
 
@@ -101,8 +100,11 @@ impl PlatformVersion {
 /// satisfy both layers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedPolicy {
+    /// Policy id, the name `--project` and `--set` address it by.
     pub id: String,
+    /// Project the policy mirrors, such as `cinc`.
     pub project: String,
+    /// Upstream channel the project is mirrored from.
     pub channel: String,
     /// Effective floor, after the global floor, the policy floor and CLI
     /// narrowing. `None` means unbounded.
@@ -113,9 +115,16 @@ pub struct ResolvedPolicy {
     pub versions: Vec<VersionGlob>,
     /// Additional `--versions` globs; empty means no extra restriction.
     pub cli_versions: Vec<VersionGlob>,
+    /// Effective platform allow-list: the policy's, intersected with
+    /// `--platform`.
     pub platforms: Selection,
+    /// The policy's per-platform version allow-lists, keyed by platform.
     pub platform_versions: BTreeMap<String, Vec<String>>,
+    /// The additional `--platform-version` filters, as parsed from the command
+    /// line.
     pub cli_platform_versions: Vec<PlatformVersion>,
+    /// Effective architecture allow-list: the policy's, intersected with
+    /// `--arch`.
     pub arches: Selection,
     /// Whether the effective bounds were widened by the policy flag or
     /// `--all-versions`.
@@ -182,6 +191,7 @@ impl ResolvedPolicy {
 /// The policies selected for one run, in configuration order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResolvedScope {
+    /// Selected policies, in configuration order.
     pub policies: Vec<ResolvedPolicy>,
 }
 
@@ -202,31 +212,51 @@ impl ResolvedScope {
 /// Why a scope could not be resolved.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ScopeError {
+    /// A version bound in the configuration or on the command line did not
+    /// parse.
     #[error(transparent)]
     InvalidVersion(#[from] VersionError),
 
+    /// A version glob in the configuration or on the command line did not
+    /// parse.
     #[error(transparent)]
     InvalidVersionGlob(#[from] VersionGlobError),
 
+    /// `--everything` was combined with `--project`.
     #[error("--everything cannot be combined with --project `{project}`")]
-    EverythingWithProject { project: String },
+    EverythingWithProject {
+        /// The first project named after `--project`.
+        project: String,
+    },
 
+    /// A `--project` selector matched neither a policy id nor a project.
     #[error("unknown project or policy selector `{selector}`")]
-    UnknownProject { selector: String },
+    UnknownProject {
+        /// The selector that matched nothing.
+        selector: String,
+    },
 
+    /// A `--platform-version` filter is not `VERSION` or `PLATFORM/VERSION`.
     #[error(
         "invalid platform version filter `{value}`: \
          expected `VERSION` or `PLATFORM/VERSION`"
     )]
-    InvalidPlatformVersion { value: String },
+    InvalidPlatformVersion {
+        /// Rejected filter.
+        value: String,
+    },
 
+    /// CLI filters pushed the effective floor above the effective ceiling.
     #[error(
         "policy `{policy_id}`: min_version `{min}` is above max_version `{max}` \
          after CLI filters"
     )]
     MinAboveMax {
+        /// Policy whose bounds conflict.
         policy_id: String,
+        /// Effective floor after filtering.
         min: String,
+        /// Effective ceiling after filtering.
         max: String,
     },
 }
@@ -238,6 +268,16 @@ impl Config {
     /// [`Config::apply_overrides`] first. The configuration is not validated
     /// here, but malformed bounds or globs found during resolution are reported
     /// as [`ScopeError`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScopeError::EverythingWithProject`] when `--everything` meets
+    /// `--project` and [`ScopeError::UnknownProject`] for a selector that
+    /// matches no policy id and no project. Returns [`ScopeError::InvalidVersion`],
+    /// [`ScopeError::InvalidVersionGlob`] or
+    /// [`ScopeError::InvalidPlatformVersion`] when a configured bound, a glob or
+    /// a filter does not parse, and [`ScopeError::MinAboveMax`] when the CLI
+    /// filters leave a policy whose floor sorts above its ceiling.
     pub fn resolve(&self, args: &ScopeArgs) -> Result<ResolvedScope, ScopeError> {
         if args.everything {
             if let Some(project) = args.projects.first() {

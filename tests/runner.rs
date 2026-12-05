@@ -26,7 +26,7 @@ use cinc_mirror::ledger::{
 use cinc_mirror::net::RateLimiter;
 use cinc_mirror::oci::{OciAuth, OciConfig, OciError, Registry};
 use cinc_mirror::report::EXIT_OK;
-use cinc_mirror::runner::{run, Order, RunError, RunOpts};
+use cinc_mirror::runner::{run, Order, Retention, RunError, RunOpts};
 use cinc_mirror::scope::{ResolvedPolicy, ResolvedScope};
 use cinc_mirror::source::transport::{PayloadTransport, RetryPolicy, TransportError};
 use cinc_mirror::source::{Fetched, Fetcher, Source, SourceError};
@@ -137,11 +137,12 @@ fn artifact_of(spec: &Spec) -> Artifact {
 }
 
 fn listing(entries: impl IntoIterator<Item = String>) -> String {
+    use std::fmt::Write as _;
+
     let mut body = String::from("<html><body><table>");
     for entry in entries {
-        body.push_str(&format!(
-            r#"<tr><td><a href="{entry}">{entry}</a></td></tr>"#
-        ));
+        write!(body, r#"<tr><td><a href="{entry}">{entry}</a></td></tr>"#)
+            .expect("writing into a String cannot fail");
     }
     body.push_str("</table></body></html>");
     body
@@ -240,10 +241,41 @@ impl Fetcher for FakeUpstream {
 /// Counts concurrent entries and the high-water mark.
 struct InFlight<'a>(&'a AtomicUsize);
 
-impl<'a> Drop for InFlight<'a> {
+impl Drop for InFlight<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// What `FakePayload::set_corrupt` serves from then on.
+///
+/// Only `Corrupted` is ever selected; `Genuine` names the other side of the
+/// decision so the call site says what it switches to.
+#[expect(
+    dead_code,
+    reason = "both sides of the decision are named, but the tests only ever switch to the failing side"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PayloadBytes {
+    /// The fixture bytes, so the expected digest matches.
+    Genuine,
+    /// Same-length zeroes, so the digest check fails.
+    Corrupted,
+}
+
+/// Whether `FakePayload` still finds the artifact upstream.
+///
+/// Only `Gone` is ever selected; see [`PayloadBytes`].
+#[expect(
+    dead_code,
+    reason = "both sides of the decision are named, but the tests only ever switch to the failing side"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PayloadAvailability {
+    /// The artifact is still there.
+    Present,
+    /// Upstream answers 404.
+    Gone,
 }
 
 /// A payload rung that serves fixture bytes and records every call.
@@ -267,17 +299,21 @@ impl FakePayload {
         self.fail_next.store(count, Ordering::SeqCst);
     }
 
-    fn set_corrupt(&self, corrupt: bool) {
-        self.corrupt.store(corrupt, Ordering::SeqCst);
+    fn set_corrupt(&self, bytes: PayloadBytes) {
+        self.corrupt
+            .store(bytes == PayloadBytes::Corrupted, Ordering::SeqCst);
     }
 
-    fn set_gone(&self, gone: bool) {
-        self.gone.store(gone, Ordering::SeqCst);
+    fn set_gone(&self, availability: PayloadAvailability) {
+        self.gone
+            .store(availability == PayloadAvailability::Gone, Ordering::SeqCst);
     }
 
     fn set_delay(&self, delay: Duration) {
-        self.delay_millis
-            .store(delay.as_millis() as usize, Ordering::SeqCst);
+        self.delay_millis.store(
+            usize::try_from(delay.as_millis()).expect("delay fits in usize"),
+            Ordering::SeqCst,
+        );
     }
 
     fn max_in_flight(&self) -> usize {
@@ -307,7 +343,10 @@ impl PayloadTransport for FakePayload {
         let _flight = self.enter();
         let delay = self.delay_millis.load(Ordering::SeqCst);
         if delay > 0 {
-            tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+            tokio::time::sleep(Duration::from_millis(
+                u64::try_from(delay).expect("delay fits in u64"),
+            ))
+            .await;
         }
 
         if self.fail_next.load(Ordering::SeqCst) > 0 {
@@ -365,7 +404,7 @@ impl PayloadTransport for FakePayload {
                 path: dest.display().to_string(),
                 source,
             })?;
-        Ok((bytes.len() - start) as u64)
+        Ok(u64::try_from(bytes.len() - start).expect("served length fits in u64"))
     }
 }
 
@@ -410,8 +449,10 @@ impl FakeTarget {
     }
 
     fn set_delay(&self, delay: Duration) {
-        self.delay_millis
-            .store(delay.as_millis() as usize, Ordering::SeqCst);
+        self.delay_millis.store(
+            usize::try_from(delay.as_millis()).expect("delay fits in usize"),
+            Ordering::SeqCst,
+        );
     }
 
     fn fail_next_puts(&self, count: usize) {
@@ -498,7 +539,10 @@ impl Target for FakeTarget {
         let _flight = self.enter();
         let delay = self.delay_millis.load(Ordering::SeqCst);
         if delay > 0 {
-            tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+            tokio::time::sleep(Duration::from_millis(
+                u64::try_from(delay).expect("delay fits in u64"),
+            ))
+            .await;
         }
         if self.fail_puts.load(Ordering::SeqCst) > 0 {
             self.fail_puts.fetch_sub(1, Ordering::SeqCst);
@@ -591,8 +635,10 @@ impl Fixture {
             delay_millis: AtomicUsize::new(0),
         });
 
-        let source = Source::with_fetcher(Arc::clone(&upstream) as Arc<dyn Fetcher>, base_url())
-            .with_payload_transports(vec![Arc::clone(&payload) as Arc<dyn PayloadTransport>])
+        let fetcher = Arc::clone(&upstream);
+        let transport = Arc::clone(&payload);
+        let source = Source::with_fetcher(fetcher, base_url())
+            .with_payload_transports(vec![transport])
             .with_retry_policy(RetryPolicy::new(1, Duration::ZERO));
 
         Self {
@@ -726,7 +772,10 @@ impl Fixture {
     }
 
     fn seed_satisfied(&mut self, spec: &Spec, targets: &[&str]) {
-        self.seed_seen(spec, Some(spec.body.len() as u64));
+        self.seed_seen(
+            spec,
+            Some(u64::try_from(spec.body.len()).expect("body length fits in u64")),
+        );
         self.seed_verified(spec);
         for target in targets {
             self.seed_published(spec, target);
@@ -751,20 +800,26 @@ impl Fixture {
 
     fn ctx(self, run_id: &str) -> Ctx {
         let targets = self.targets.clone();
-        self.ctx_with(
-            run_id,
-            TargetSet::from_targets(
-                targets
-                    .into_iter()
-                    .map(|target| target as Arc<dyn Target>)
-                    .collect(),
-            ),
-        )
+        self.ctx_with(run_id, TargetSet::from_targets(dyn_targets(targets)))
     }
 }
 
 fn base_url() -> Url {
     Url::parse(BASE).expect("base url")
+}
+
+/// Hand the mock targets to a run as the trait objects it takes.
+///
+/// Written once so every call site coerces `Arc<FakeTarget>` to
+/// `Arc<dyn Target>` through an explicit binding instead of an `as` cast.
+fn dyn_targets(targets: impl IntoIterator<Item = Arc<FakeTarget>>) -> Vec<Arc<dyn Target>> {
+    targets
+        .into_iter()
+        .map(|target| {
+            let erased: Arc<dyn Target> = target;
+            erased
+        })
+        .collect()
 }
 
 fn policy(project: &str) -> ResolvedPolicy {
@@ -848,14 +903,14 @@ async fn queue_order_is_deterministic_and_skips_satisfied() {
     assert_eq!(summary.exit_code, 0);
 
     let puts = target.puts();
-    let order: Vec<String> = puts.iter().map(|record| record.key.clone()).collect();
+    let put_order: Vec<String> = puts.iter().map(|record| record.key.clone()).collect();
     assert_eq!(
-        order,
+        put_order,
         vec![artifact_of(&newer).key(), artifact_of(&older).key()],
         "versions sort numerically descending"
     );
     assert!(
-        !order.contains(&artifact_of(&satisfied).key()),
+        !put_order.contains(&artifact_of(&satisfied).key()),
         "a row published everywhere is dropped before ordering"
     );
 }
@@ -1085,7 +1140,10 @@ async fn interrupted_upload_is_requeued_and_downloads_nothing() {
     let dir = TempDir::new().expect("state dir");
     let package = one_package();
     let mut fixture = Fixture::new(dir.path(), std::slice::from_ref(&package), &["t1"], 1, 1);
-    fixture.seed_seen(&package, Some(package.body.len() as u64));
+    fixture.seed_seen(
+        &package,
+        Some(u64::try_from(package.body.len()).expect("body length fits in u64")),
+    );
     fixture.seed_verified(&package);
     fixture.seed_uploading(&package, "t1");
     fixture.seed_blob(&package);
@@ -1113,7 +1171,7 @@ async fn corrupt_payload_fails_the_run_then_recovers() {
     let dir = TempDir::new().expect("state dir");
     let package = one_package();
     let first_fixture = Fixture::new(dir.path(), std::slice::from_ref(&package), &["t1"], 1, 1);
-    first_fixture.payload.set_corrupt(true);
+    first_fixture.payload.set_corrupt(PayloadBytes::Corrupted);
     let first_target = Arc::clone(&first_fixture.targets[0]);
     let first_ctx = first_fixture.ctx("run-1");
 
@@ -1226,7 +1284,9 @@ async fn hash_change_opens_one_incident_and_publishes_only_the_superseded_ref() 
 
     {
         let ledger = change_ctx.ledger.lock().await;
-        let incidents = ledger.incidents(IncidentFilter::open()).expect("incidents");
+        let incidents = ledger
+            .incidents(&IncidentFilter::open())
+            .expect("incidents");
         assert_eq!(incidents.len(), 1);
         assert_eq!(incidents[0].kind, IncidentKind::HashChanged);
         let old_row = ledger.artifact(&old.key()).expect("old row").expect("old");
@@ -1275,7 +1335,7 @@ async fn a_tag_that_already_holds_other_bytes_opens_a_conflict_incident() {
         .ledger
         .lock()
         .await
-        .incidents(IncidentFilter::open())
+        .incidents(&IncidentFilter::open())
         .expect("incidents");
     assert_eq!(incidents.len(), 1);
     assert_eq!(incidents[0].kind, IncidentKind::TagConflict);
@@ -1287,7 +1347,7 @@ async fn a_payload_gone_upstream_opens_one_incident_and_stops_failing_the_run() 
     let dir = TempDir::new().expect("state dir");
     let package = one_package();
     let fixture = Fixture::new(dir.path(), std::slice::from_ref(&package), &["t1"], 1, 1);
-    fixture.payload.set_gone(true);
+    fixture.payload.set_gone(PayloadAvailability::Gone);
 
     let ctx = fixture.ctx("run-1");
     let summary = run(&ctx, RunOpts::default()).await.expect("run");
@@ -1310,7 +1370,7 @@ async fn a_payload_gone_upstream_opens_one_incident_and_stops_failing_the_run() 
         .ledger
         .lock()
         .await
-        .incidents(IncidentFilter::open())
+        .incidents(&IncidentFilter::open())
         .expect("incidents");
     assert_eq!(incidents.len(), 1);
     assert_eq!(incidents[0].kind, IncidentKind::Unrecoverable);
@@ -1318,7 +1378,7 @@ async fn a_payload_gone_upstream_opens_one_incident_and_stops_failing_the_run() 
     // The row stays unsatisfied, so a later run tries again; the incident is
     // already known and no longer fails the run.
     let repeat = Fixture::new(dir.path(), std::slice::from_ref(&package), &["t1"], 1, 1);
-    repeat.payload.set_gone(true);
+    repeat.payload.set_gone(PayloadAvailability::Gone);
     let again = run(&repeat.ctx("run-2"), RunOpts::default())
         .await
         .expect("second run");
@@ -1365,6 +1425,10 @@ async fn a_reference_that_holds_the_same_bytes_under_an_oci_digest_is_no_conflic
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one collision scenario: both colliding packages and the unrelated one are asserted in one pass"
+)]
 async fn an_arch_collision_opens_one_incident_and_the_run_continues() {
     clear_security_env();
     let dir = TempDir::new().expect("state dir");
@@ -1444,7 +1508,9 @@ async fn an_arch_collision_opens_one_incident_and_the_run_continues() {
 
     {
         let ledger = ctx.ledger.lock().await;
-        let incidents = ledger.incidents(IncidentFilter::open()).expect("incidents");
+        let incidents = ledger
+            .incidents(&IncidentFilter::open())
+            .expect("incidents");
         assert_eq!(incidents.len(), 1);
         let incident = &incidents[0];
         assert_eq!(incident.kind, IncidentKind::ArchCollision);
@@ -1573,7 +1639,7 @@ async fn an_arch_collision_for_an_ignored_project_opens_no_incident() {
     let ledger = ctx.ledger.lock().await;
     assert!(
         ledger
-            .incidents(IncidentFilter::open())
+            .incidents(&IncidentFilter::open())
             .expect("incidents")
             .is_empty(),
         "an ignored project opens no incident"
@@ -1625,7 +1691,7 @@ async fn a_qualified_tag_from_the_ledger_survives_a_changed_crawl_order() {
     );
     assert_eq!(
         target.owner(&kept_artifact.tag()),
-        Some(conflicting_artifact.sha256.clone()),
+        Some(conflicting_artifact.sha256),
         "the plain tag goes to the other build instead of a second copy"
     );
 }
@@ -1980,7 +2046,9 @@ async fn gc_after_keeps_the_replacement_blob_until_the_incident_is_acked() {
 
     let incident = {
         let ledger = change_ctx.ledger.lock().await;
-        let incidents = ledger.incidents(IncidentFilter::open()).expect("incidents");
+        let incidents = ledger
+            .incidents(&IncidentFilter::open())
+            .expect("incidents");
         assert_eq!(incidents.len(), 1);
         assert_eq!(incidents[0].kind, IncidentKind::HashChanged);
         incidents[0].id.clone()
@@ -1999,19 +2067,14 @@ async fn gc_after_keeps_the_replacement_blob_until_the_incident_is_acked() {
 
     // `ack --republish` needs the replacement locally and succeeds.
     let mut ledger = change_ctx.ledger.into_inner();
-    let targets = TargetSet::from_targets(
-        change_targets
-            .into_iter()
-            .map(|target| target as Arc<dyn Target>)
-            .collect(),
-    );
+    let targets = TargetSet::from_targets(dyn_targets(change_targets));
     cinc_mirror::incident::ack(
         &mut ledger,
         &targets,
         &change_config,
         &incident,
         Some("replacement verified"),
-        true,
+        cinc_mirror::incident::Republish::Replace,
     )
     .await
     .expect("ack --republish");
@@ -2065,10 +2128,9 @@ async fn fans_out_to_the_oci_registry_and_a_local_rsync_directory() {
         password_file: None,
     })
     .expect("rsync target");
-    let targets = TargetSet::from_targets(vec![
-        Arc::new(oci) as Arc<dyn Target>,
-        Arc::new(rsync) as Arc<dyn Target>,
-    ]);
+    let oci: Arc<dyn Target> = Arc::new(oci);
+    let rsync: Arc<dyn Target> = Arc::new(rsync);
+    let targets = TargetSet::from_targets(vec![oci, rsync]);
     let ctx = fixture.ctx_with("run-1", targets);
 
     let summary = run(&ctx, RunOpts::default()).await.expect("run");
@@ -2181,7 +2243,7 @@ async fn prune_deletes_a_stale_tag_at_the_end_of_a_run() {
     let summary = run(
         &ctx,
         RunOpts {
-            prune: true,
+            retention: Retention::Selected,
             ..RunOpts::default()
         },
     )
@@ -2227,7 +2289,7 @@ async fn a_dry_run_deletes_the_probe_and_reports_the_rest() {
     let summary = run(
         &ctx,
         RunOpts {
-            prune: true,
+            retention: Retention::Selected,
             dry_run: true,
             ..RunOpts::default()
         },
@@ -2279,7 +2341,7 @@ async fn a_dry_run_on_a_405_endpoint_skips_the_target() {
     let summary = run(
         &ctx,
         RunOpts {
-            prune: true,
+            retention: Retention::Selected,
             dry_run: true,
             ..RunOpts::default()
         },
@@ -2315,7 +2377,7 @@ async fn a_prune_failure_leaves_the_run_exit_code_alone() {
     let summary = run(
         &ctx,
         RunOpts {
-            prune: true,
+            retention: Retention::Selected,
             ..RunOpts::default()
         },
     )
@@ -2387,7 +2449,7 @@ async fn a_project_with_a_skipped_document_is_held_back() {
     let summary = run(
         &ctx,
         RunOpts {
-            prune: true,
+            retention: Retention::Selected,
             ..RunOpts::default()
         },
     )
@@ -2426,7 +2488,7 @@ async fn a_collision_keeps_the_digest_qualified_tag_wanted() {
     let summary = run(
         &ctx,
         RunOpts {
-            prune: true,
+            retention: Retention::Selected,
             dry_run: true,
             ..RunOpts::default()
         },

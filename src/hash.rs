@@ -192,6 +192,11 @@ impl Hasher {
         let mut prefix = File::open(path)?.take(len);
         let read = hasher.update_reader(&mut prefix)?;
         if read != len {
+            #[expect(
+                clippy::unnecessary_debug_formatting,
+                reason = "the diagnostic quotes and escapes the path on purpose; `Path::display` \
+                          would render a non-UTF-8 name lossily and drop the quotes"
+            )]
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 format!("{path:?} holds {read} of the expected {len} partial bytes"),
@@ -221,7 +226,7 @@ impl Hasher {
         self.sha512.update(chunk);
         self.sha1.update(chunk);
         self.md5.update(chunk);
-        self.size += chunk.len() as u64;
+        self.size += u64::try_from(chunk.len()).unwrap_or(u64::MAX);
     }
 
     /// Bytes hashed so far.
@@ -252,7 +257,7 @@ impl Hasher {
                 break;
             }
             self.update(&buffer[..read]);
-            total += read as u64;
+            total += u64::try_from(read).unwrap_or(u64::MAX);
         }
         Ok(total)
     }

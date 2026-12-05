@@ -21,6 +21,7 @@
 //! Tokens are read from the environment at use time and never appear in the
 //! ledger, the alerts, errors or logs.
 
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -168,18 +169,7 @@ pub async fn open(
     // A hash change needs the old row; every other incident needs the artifact
     // it names. Check before creating an issue so a missing row cannot leave an
     // orphan issue behind.
-    match kind {
-        IncidentKind::HashChanged => {
-            if ledger.artifact(&old_key)?.is_none() {
-                return Err(IncidentError::MissingArtifact { key: old_key });
-            }
-        }
-        _ => {
-            if ledger.artifact(&artifact_key)?.is_none() {
-                return Err(IncidentError::MissingArtifact { key: artifact_key });
-            }
-        }
-    }
+    require_known_rows(ledger, kind, &artifact_key, &old_key)?;
 
     let provisional = Incident {
         id: id.clone(),
@@ -204,54 +194,51 @@ pub async fn open(
         }
     };
 
-    let event = match kind {
-        IncidentKind::HashChanged => {
-            let mut detail = json!({
+    let event = if kind == IncidentKind::HashChanged {
+        let mut detail = json!({
+            "old_key": old_key,
+            "old_sha256": old_sha256,
+            "new_sha256": new_sha256,
+            "artifact": ledger::artifact_detail(artifact),
+            "upstream_path": upstream_path,
+            "metadata": serde_json::from_str::<Value>(&artifact.metadata_json)
+                .unwrap_or(Value::Null),
+        });
+        if let Some(url) = issue_url.as_deref() {
+            detail["issue_url"] = json!(url);
+        }
+        Event::new(
+            event_run_id("incident"),
+            1,
+            detected_at,
+            EventKind::HashChanged,
+        )
+        .with_artifact(artifact_key)
+        .with_detail(detail)
+    } else {
+        let mut detail = json!({
+            "id": id,
+            "kind": kind.as_str(),
+            "artifact_key": artifact_key,
+            "old_sha256": old_sha256,
+            "new_sha256": new_sha256,
+            "upstream_path": upstream_path,
+            "detail": {
+                "upstream_path": upstream_path,
                 "old_key": old_key,
-                "old_sha256": old_sha256,
-                "new_sha256": new_sha256,
-                "artifact": ledger::artifact_detail(artifact),
-                "upstream_path": upstream_path,
-                "metadata": serde_json::from_str::<Value>(&artifact.metadata_json)
-                    .unwrap_or(Value::Null),
-            });
-            if let Some(url) = issue_url.as_deref() {
-                detail["issue_url"] = json!(url);
-            }
-            Event::new(
-                event_run_id("incident"),
-                1,
-                detected_at,
-                EventKind::HashChanged,
-            )
-            .with_artifact(artifact_key)
-            .with_detail(detail)
+            },
+        });
+        if let Some(url) = issue_url.as_deref() {
+            detail["issue_url"] = json!(url);
         }
-        _ => {
-            let mut detail = json!({
-                "id": id,
-                "kind": kind.as_str(),
-                "artifact_key": artifact_key,
-                "old_sha256": old_sha256,
-                "new_sha256": new_sha256,
-                "upstream_path": upstream_path,
-                "detail": {
-                    "upstream_path": upstream_path,
-                    "old_key": old_key,
-                },
-            });
-            if let Some(url) = issue_url.as_deref() {
-                detail["issue_url"] = json!(url);
-            }
-            Event::new(
-                event_run_id("incident"),
-                1,
-                detected_at,
-                EventKind::IncidentOpened,
-            )
-            .with_artifact(artifact_key)
-            .with_detail(detail)
-        }
+        Event::new(
+            event_run_id("incident"),
+            1,
+            detected_at,
+            EventKind::IncidentOpened,
+        )
+        .with_artifact(artifact_key)
+        .with_detail(detail)
     };
 
     ledger.append(&event)?;
@@ -266,15 +253,48 @@ pub async fn open(
     Ok(incident)
 }
 
+/// Check the ledger rows an incident refers to exist.
+///
+/// A hash change names the old artifact under its superseded key, every other
+/// kind names the artifact itself.
+fn require_known_rows(
+    ledger: &Ledger,
+    kind: IncidentKind,
+    artifact_key: &str,
+    old_key: &str,
+) -> Result<(), IncidentError> {
+    let key = if kind == IncidentKind::HashChanged {
+        old_key
+    } else {
+        artifact_key
+    };
+    if ledger.artifact(key)?.is_none() {
+        return Err(IncidentError::MissingArtifact {
+            key: key.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Whether an acknowledgement also moves the canonical reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Republish {
+    /// Publish the replacement under its canonical reference on every enabled
+    /// target before closing the incident.
+    Replace,
+    /// Only record the acknowledgement; the targets keep naming the old bytes.
+    Skip,
+}
+
 /// Acknowledge an incident, optionally moving the canonical reference.
 ///
-/// `republish` publishes the replacement artifact under its canonical reference
-/// on every enabled target first. Before any canonical path moves, every target
-/// is asked to preserve the old bytes under the superseded name. Only when every
-/// target succeeded are the old publication rows marked `superseded`, followed
-/// by the `incident_acked` event. A target failure restores the targets that
-/// already moved and returns [`IncidentError::RepublishFailed`] without
-/// acknowledging the incident.
+/// [`Republish::Replace`] publishes the replacement artifact under its canonical
+/// reference on every enabled target first. Before any canonical path moves,
+/// every target is asked to preserve the old bytes under the superseded name.
+/// Only when every target succeeded are the old publication rows marked
+/// `superseded`, followed by the `incident_acked` event. A target failure
+/// restores the targets that already moved and returns
+/// [`IncidentError::RepublishFailed`] without acknowledging the incident.
 ///
 /// # Errors
 ///
@@ -288,27 +308,147 @@ pub async fn ack(
     config: &Config,
     id: &str,
     note: Option<&str>,
-    republish: bool,
+    republish: Republish,
 ) -> Result<(), IncidentError> {
     let incident = show(ledger, id)?;
 
-    if republish {
-        let plan = republish_plan(ledger, &incident)?;
-        let store = Store::open(&config.state_dir)?;
-        let replacement_path = store.path(&plan.replacement.sha256)?;
-        let old_path = store.path(&plan.old_artifact.sha256)?;
-        if !replacement_path.is_file() {
+    match republish {
+        Republish::Replace => {
+            republish_incident(ledger, targets, config, &incident, note).await?;
+        }
+        Republish::Skip => {
+            ledger.append(
+                &Event::new(event_run_id("ack"), 1, Utc::now(), EventKind::IncidentAcked)
+                    .with_detail(json!({"id": id, "note": note})),
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Publish the replacement everywhere, then record the move in the ledger.
+///
+/// The `incident_acked` event is the last thing appended: every target has to
+/// hold the replacement before any canonical reference moves.
+async fn republish_incident(
+    ledger: &mut Ledger,
+    targets: &TargetSet,
+    config: &Config,
+    incident: &Incident,
+    note: Option<&str>,
+) -> Result<(), IncidentError> {
+    let id = incident.id.as_str();
+    let plan = republish_plan(ledger, incident)?;
+    let store = Store::open(&config.state_dir)?;
+    let replacement_path = store.path(&plan.replacement.sha256)?;
+    let old_path = store.path(&plan.old_artifact.sha256)?;
+    if !replacement_path.is_file() {
+        return Err(IncidentError::RepublishFailed {
+            id: id.to_string(),
+            target: "local-store".to_string(),
+            reason: format!("no verified blob for {}", plan.replacement.sha256),
+        });
+    }
+
+    let succeeded = publish_everywhere(targets, &plan, &replacement_path, &old_path, id).await?;
+
+    let run_id = event_run_id("ack");
+    let mut seq = 1;
+
+    // The replacement really is published now; record it so the next run
+    // and repair do not chase it again.
+    for (target, outcome) in &succeeded {
+        ledger.append(
+            &Event::new(run_id.clone(), seq, Utc::now(), EventKind::Published)
+                .with_artifact(plan.replacement.key())
+                .with_target(target.name())
+                .with_detail(json!({
+                    "remote_ref": outcome.remote_ref,
+                    "remote_digest": outcome.remote_digest,
+                    "incident": id,
+                })),
+        )?;
+        seq += 1;
+    }
+
+    for target in targets.all() {
+        if let Some(publication) = ledger.publication(&plan.old_key, target.name())? {
+            if publication.status != PublicationStatus::Superseded {
+                ledger.append(
+                    &Event::new(
+                        run_id.clone(),
+                        seq,
+                        Utc::now(),
+                        EventKind::PublicationSuperseded,
+                    )
+                    .with_artifact(plan.old_key.clone())
+                    .with_target(target.name())
+                    .with_detail(json!({
+                        "incident": id,
+                        "replacement": plan.replacement_key,
+                    })),
+                )?;
+                seq += 1;
+            }
+        }
+    }
+
+    ledger.append(
+        &Event::new(run_id, seq, Utc::now(), EventKind::IncidentAcked)
+            .with_detail(json!({"id": id, "note": note})),
+    )?;
+    Ok(())
+}
+
+/// Keep the old bytes on every target, then publish the replacement there.
+///
+/// Returns the targets that really published it. A failure on any target
+/// restores the ones that already moved and returns
+/// [`IncidentError::RepublishFailed`].
+async fn publish_everywhere<'a>(
+    targets: &'a TargetSet,
+    plan: &RepublishPlan,
+    replacement_path: &Path,
+    old_path: &Path,
+    id: &str,
+) -> Result<Vec<(&'a Arc<dyn Target>, PutOutcome)>, IncidentError> {
+    // Keep the old bytes recoverable before any canonical path moves. This
+    // is a server-side copy on targets that need one; OCI needs nothing.
+    for target in targets.all() {
+        if let Err(error) = target.preserve_superseded(&plan.old_artifact).await {
             return Err(IncidentError::RepublishFailed {
                 id: id.to_string(),
-                target: "local-store".to_string(),
-                reason: format!("no verified blob for {}", plan.replacement.sha256),
+                target: target.name().to_string(),
+                reason: error.to_string(),
             });
         }
+    }
 
-        // Keep the old bytes recoverable before any canonical path moves. This
-        // is a server-side copy on targets that need one; OCI needs nothing.
-        for target in targets.all() {
-            if let Err(error) = target.preserve_superseded(&plan.old_artifact).await {
+    let mut succeeded: Vec<(&Arc<dyn Target>, PutOutcome)> = Vec::new();
+    for target in targets.all() {
+        match target.republish(&plan.replacement, replacement_path).await {
+            Ok(outcome) => succeeded.push((target, outcome)),
+            Err(error) => {
+                for (done, _) in &succeeded {
+                    if old_path.is_file() {
+                        if let Err(rollback) = done.republish(&plan.old_artifact, old_path).await {
+                            tracing::warn!(
+                                target = done.name(),
+                                %rollback,
+                                "could not restore the old canonical reference \
+                                 after a republish failure"
+                            );
+                        }
+                    } else {
+                        tracing::warn!(
+                            target = done.name(),
+                            sha256 = %plan.old_artifact.sha256,
+                            "the old blob is not in the local store; the canonical \
+                             reference could not be restored"
+                        );
+                    }
+                }
                 return Err(IncidentError::RepublishFailed {
                     id: id.to_string(),
                     target: target.name().to_string(),
@@ -316,95 +456,8 @@ pub async fn ack(
                 });
             }
         }
-
-        let mut succeeded: Vec<(&Arc<dyn Target>, PutOutcome)> = Vec::new();
-        for target in targets.all() {
-            match target.republish(&plan.replacement, &replacement_path).await {
-                Ok(outcome) => succeeded.push((target, outcome)),
-                Err(error) => {
-                    for (done, _) in &succeeded {
-                        if old_path.is_file() {
-                            if let Err(rollback) =
-                                done.republish(&plan.old_artifact, &old_path).await
-                            {
-                                tracing::warn!(
-                                    target = done.name(),
-                                    %rollback,
-                                    "could not restore the old canonical reference \
-                                     after a republish failure"
-                                );
-                            }
-                        } else {
-                            tracing::warn!(
-                                target = done.name(),
-                                sha256 = %plan.old_artifact.sha256,
-                                "the old blob is not in the local store; the canonical \
-                                 reference could not be restored"
-                            );
-                        }
-                    }
-                    return Err(IncidentError::RepublishFailed {
-                        id: id.to_string(),
-                        target: target.name().to_string(),
-                        reason: error.to_string(),
-                    });
-                }
-            }
-        }
-
-        let run_id = event_run_id("ack");
-        let mut seq = 1;
-
-        // The replacement really is published now; record it so the next run
-        // and repair do not chase it again.
-        for (target, outcome) in &succeeded {
-            ledger.append(
-                &Event::new(run_id.clone(), seq, Utc::now(), EventKind::Published)
-                    .with_artifact(plan.replacement.key())
-                    .with_target(target.name())
-                    .with_detail(json!({
-                        "remote_ref": outcome.remote_ref,
-                        "remote_digest": outcome.remote_digest,
-                        "incident": id,
-                    })),
-            )?;
-            seq += 1;
-        }
-
-        for target in targets.all() {
-            if let Some(publication) = ledger.publication(&plan.old_key, target.name())? {
-                if publication.status != PublicationStatus::Superseded {
-                    ledger.append(
-                        &Event::new(
-                            run_id.clone(),
-                            seq,
-                            Utc::now(),
-                            EventKind::PublicationSuperseded,
-                        )
-                        .with_artifact(plan.old_key.clone())
-                        .with_target(target.name())
-                        .with_detail(json!({
-                            "incident": id,
-                            "replacement": plan.replacement_key,
-                        })),
-                    )?;
-                    seq += 1;
-                }
-            }
-        }
-
-        ledger.append(
-            &Event::new(run_id, seq, Utc::now(), EventKind::IncidentAcked)
-                .with_detail(json!({"id": id, "note": note})),
-        )?;
-    } else {
-        ledger.append(
-            &Event::new(event_run_id("ack"), 1, Utc::now(), EventKind::IncidentAcked)
-                .with_detail(json!({"id": id, "note": note})),
-        )?;
     }
-
-    Ok(())
+    Ok(succeeded)
 }
 
 /// Every incident, open first and newest first within each state.
@@ -413,7 +466,7 @@ pub async fn ack(
 ///
 /// Returns [`IncidentError::Ledger`] when the query fails.
 pub fn list(ledger: &Ledger) -> Result<Vec<Incident>, IncidentError> {
-    let mut incidents = ledger.incidents(IncidentFilter::default())?;
+    let mut incidents = ledger.incidents(&IncidentFilter::default())?;
     incidents.sort_by(|left, right| {
         let rank = |state: IncidentState| match state {
             IncidentState::Open => 0,
@@ -652,7 +705,7 @@ fn find_incident(
     old_sha256: &str,
     new_sha256: &str,
 ) -> Result<Option<Incident>, IncidentError> {
-    let incidents = ledger.incidents(IncidentFilter {
+    let incidents = ledger.incidents(&IncidentFilter {
         kind: Some(kind),
         artifact_key: Some(artifact_key.to_string()),
         state: None,
@@ -698,16 +751,15 @@ fn issue_body(incident: &Incident) -> String {
     // about a file that is gone, not about bytes that changed. The other kinds
     // exist because two digests differ.
     if incident.old_sha256.is_some() && incident.old_sha256 != incident.new_sha256 {
-        body.push_str(&format!(
-            "- old sha256: `{}`\n- new sha256: `{}`\n",
-            incident.old_sha256.as_deref().unwrap_or("unknown"),
-            incident.new_sha256.as_deref().unwrap_or("unknown"),
-        ));
+        let old = incident.old_sha256.as_deref().unwrap_or("unknown");
+        let new = incident.new_sha256.as_deref().unwrap_or("unknown");
+        write!(body, "- old sha256: `{old}`\n- new sha256: `{new}`\n")
+            .expect("writing to a String cannot fail");
     } else if let Some(sha256) = incident.new_sha256.as_deref() {
-        body.push_str(&format!("- sha256: `{sha256}`\n"));
+        writeln!(body, "- sha256: `{sha256}`").expect("writing to a String cannot fail");
     }
     body.push('\n');
-    body.push_str(&match incident.kind {
+    let advice = match incident.kind {
         IncidentKind::HashChanged => format!(
             "The mirror kept the old bytes. Review the change, then acknowledge it with \
              `cinc-mirror incidents ack {id}`; add `--republish` to move the canonical \
@@ -733,10 +785,20 @@ fn issue_body(incident: &Incident) -> String {
             Acknowledge with `cinc-mirror incidents ack {id}` once the pair is reviewed.",
             id = incident.id,
         ),
-    });
+    };
+    body.push_str(&advice);
     body
 }
 
+/// Say a newly opened incident out loud, on stderr.
+///
+/// This is the one message the library writes itself: a security incident has to
+/// reach the operator even when `RUST_LOG` filters everything else out, and it
+/// must not land in a `--json` report on stdout.
+#[expect(
+    clippy::print_stderr,
+    reason = "a security alert must reach stderr even when the log filter hides it"
+)]
 fn announce(incident: &Incident) {
     // Two identical digests read as noise ("same -> same"); an unrecoverable
     // incident carries the digest only once.

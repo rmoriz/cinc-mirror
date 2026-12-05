@@ -92,11 +92,12 @@ fn source_over(fake: FakeUpstream) -> Source {
 }
 
 fn listing(entries: &[&str]) -> String {
+    use std::fmt::Write as _;
+
     let mut body = String::from("<html><body><table>");
     for entry in entries {
-        body.push_str(&format!(
-            r#"<tr><td><a href="{entry}">{entry}</a></td></tr>"#
-        ));
+        write!(body, r#"<tr><td><a href="{entry}">{entry}</a></td></tr>"#)
+            .expect("writing into a String cannot fail");
     }
     body.push_str("</table></body></html>");
     body
@@ -127,6 +128,10 @@ fn metadata(
 ///
 /// Sizes: 1000 (19.4.46/debian/13/amd64), 2000 (19.4.46/debian/13/arm64),
 /// 4000 (19.4.46/ubuntu/24.04/amd64), 3000 (19.3.14/debian/12/amd64).
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture dataset; splitting the table would scatter the pages a test compares against"
+)]
 fn fixture() -> FakeUpstream {
     let mut pages = HashMap::new();
     let mut lengths = HashMap::new();
@@ -292,11 +297,20 @@ fn policy() -> ProjectPolicy {
     policy
 }
 
-fn oci_target(name: &str, enabled: bool) -> TargetConfig {
+/// Whether a configured target takes part in a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetState {
+    /// The target publishes.
+    Enabled,
+    /// The target is configured but skipped.
+    Disabled,
+}
+
+fn oci_target(name: &str, state: TargetState) -> TargetConfig {
     TargetConfig {
         name: name.to_string(),
         kind: TargetKind::Oci,
-        enabled,
+        enabled: state == TargetState::Enabled,
         registry: Some("ghcr.io".to_string()),
         namespace: Some("rmoriz/cinc-mirror".to_string()),
         url: None,
@@ -328,9 +342,9 @@ fn config(state_dir: &std::path::Path, max_bandwidth: &str) -> Config {
         max_bandwidth: max_bandwidth.to_string(),
         projects: vec![policy()],
         targets: vec![
-            oci_target("ghcr", true),
+            oci_target("ghcr", TargetState::Enabled),
             rsync_target("backup"),
-            oci_target("disabled", false),
+            oci_target("disabled", TargetState::Disabled),
         ],
         ..Config::default()
     }
@@ -357,7 +371,7 @@ fn parses_mlsd_lines() {
     let sizes = parse_mlsd(
         &lines
             .iter()
-            .map(|line| line.to_string())
+            .map(std::string::ToString::to_string)
             .collect::<Vec<_>>(),
     );
 
@@ -375,8 +389,12 @@ fn parses_mlsd_lines() {
 #[tokio::test]
 async fn size_falls_back_to_head_when_mlsd_missing() {
     let fake = std::sync::Arc::new(fixture());
-    let source = Source::with_fetcher(fake.clone(), Url::parse(HTTPS_BASE).expect("base url"))
-        .with_ftp("127.0.0.1", 1, "pub/cinc/files");
+    let fetcher = std::sync::Arc::clone(&fake);
+    let source = Source::with_fetcher(fetcher, Url::parse(HTTPS_BASE).expect("base url")).with_ftp(
+        "127.0.0.1",
+        1,
+        "pub/cinc/files",
+    );
 
     let sizes = source
         .sizes("stable/cinc/19.4.46/debian/13")
@@ -441,7 +459,7 @@ async fn crawl_orders_versions_platforms_arches_and_basenames() {
     let keys: Vec<String> = outcome
         .artifacts
         .iter()
-        .map(|artifact| artifact.key())
+        .map(cinc_mirror::Artifact::key)
         .collect();
     assert_eq!(
         keys,
@@ -516,7 +534,7 @@ async fn crawl_uses_the_metadata_platform_version_for_alias_directories() {
     let keys: Vec<String> = outcome
         .artifacts
         .iter()
-        .map(|artifact| artifact.key())
+        .map(cinc_mirror::Artifact::key)
         .collect();
     assert_eq!(
         keys,
@@ -572,7 +590,7 @@ async fn crawl_keeps_the_directory_when_metadata_platform_version_is_not_a_compo
     let keys: Vec<String> = outcome
         .artifacts
         .iter()
-        .map(|artifact| artifact.key())
+        .map(cinc_mirror::Artifact::key)
         .collect();
     assert_eq!(
         keys,

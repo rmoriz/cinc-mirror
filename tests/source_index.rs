@@ -35,10 +35,19 @@ const LISTING: &str = r#"<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.0 Transitiona
 </body></html>
 "#;
 
-fn entry(name: &str, is_dir: bool) -> IndexEntry {
+/// Which kind of listing entry a fixture asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    /// A directory, as the trailing `/` in an index href marks it.
+    Directory,
+    /// A file.
+    File,
+}
+
+fn entry(name: &str, kind: EntryKind) -> IndexEntry {
     IndexEntry {
         name: name.to_string(),
-        is_dir,
+        is_dir: kind == EntryKind::Directory,
     }
 }
 
@@ -59,10 +68,10 @@ fn parses_apache_autoindex() {
     assert_eq!(
         parse_index(LISTING),
         vec![
-            entry("19.4.46", true),
-            entry("19.3.14", true),
-            entry("cinc_19.4.46-1_amd64.deb", false),
-            entry("cinc_19.4.46-1_amd64.deb.metadata.json", false),
+            entry("19.4.46", EntryKind::Directory),
+            entry("19.3.14", EntryKind::Directory),
+            entry("cinc_19.4.46-1_amd64.deb", EntryKind::File),
+            entry("cinc_19.4.46-1_amd64.deb.metadata.json", EntryKind::File),
         ]
     );
 }
@@ -101,14 +110,14 @@ fn drops_traversal_and_foreign_urls() {
         r#"<a href="keep.deb">keep</a>"#,
     );
 
-    assert_eq!(parse_index(html), vec![entry("keep.deb", false)]);
+    assert_eq!(parse_index(html), vec![entry("keep.deb", EntryKind::File)]);
 }
 
 #[test]
 fn decodes_percent_encoded_names() {
     assert_eq!(
         parse_index(r#"<a href="cinc%20client%2Bdebug.deb">x</a>"#),
-        vec![entry("cinc client+debug.deb", false)]
+        vec![entry("cinc client+debug.deb", EntryKind::File)]
     );
 }
 

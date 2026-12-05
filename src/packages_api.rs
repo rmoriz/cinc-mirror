@@ -248,7 +248,7 @@ impl PackagesClient {
         api_base: &str,
         owner: &str,
         package: &str,
-        token: String,
+        token: &str,
     ) -> Result<Self, PruneError> {
         let registry = api_base.trim().trim_end_matches('/').to_string();
         if registry.is_empty() {

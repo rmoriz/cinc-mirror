@@ -18,7 +18,7 @@ const ENCODED_PACKAGE: &str = "cinc-mirror%2Fcinc";
 const TOKEN: &str = "ghp_test_token_value";
 
 fn client(mock: &MockPackages) -> PackagesClient {
-    PackagesClient::new(mock.base_url(), OWNER, PACKAGE, TOKEN.to_string()).expect("client")
+    PackagesClient::new(mock.base_url(), OWNER, PACKAGE, TOKEN).expect("client")
 }
 
 fn sorted(mut values: Vec<u64>) -> Vec<u64> {
@@ -180,7 +180,7 @@ async fn deleting_an_unknown_version_is_success() {
 
     client(&mock).delete(9_999).await.expect("404 is success");
 
-    assert!(mock.deleted().is_empty());
+    assert_eq!(mock.deleted(), Vec::<u64>::new());
 }
 
 #[tokio::test]
@@ -233,8 +233,7 @@ async fn a_405_is_unsupported() {
 #[tokio::test]
 async fn a_transport_failure_is_reported() {
     // Port 1 is reserved and closed, so the connection is refused.
-    let client = PackagesClient::new("http://127.0.0.1:1", OWNER, PACKAGE, TOKEN.to_string())
-        .expect("client");
+    let client = PackagesClient::new("http://127.0.0.1:1", OWNER, PACKAGE, TOKEN).expect("client");
 
     let error = client.versions().await.unwrap_err();
 
@@ -345,7 +344,7 @@ async fn the_catalogue_is_paged_and_listed() {
 #[test]
 fn construction_rejects_the_unusable() {
     let config = |base: &str, owner: &str, package: &str, token: &str| {
-        PackagesClient::new(base, owner, package, token.to_string())
+        PackagesClient::new(base, owner, package, token)
     };
 
     assert!(matches!(

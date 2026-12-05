@@ -115,17 +115,37 @@ impl Ord for Version {
 /// Why a version could not be parsed.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum VersionError {
+    /// The version string was empty.
     #[error("version `{value}` is empty")]
-    Empty { value: String },
+    Empty {
+        /// Rejected value.
+        value: String,
+    },
 
+    /// A dot left an empty segment, as in `19..4` or a trailing dot.
     #[error("version `{value}` has an empty segment")]
-    EmptySegment { value: String },
+    EmptySegment {
+        /// Rejected value.
+        value: String,
+    },
 
+    /// A segment contains something other than ASCII digits.
     #[error("version `{value}` has non-numeric segment `{segment}`")]
-    InvalidSegment { value: String, segment: String },
+    InvalidSegment {
+        /// Rejected value.
+        value: String,
+        /// Offending segment.
+        segment: String,
+    },
 
+    /// A segment does not fit a `u64`.
     #[error("version `{value}` has segment `{segment}` larger than 64 bits")]
-    SegmentOverflow { value: String, segment: String },
+    SegmentOverflow {
+        /// Rejected value.
+        value: String,
+        /// Offending segment.
+        segment: String,
+    },
 }
 
 /// One segment of a [`VersionGlob`].
@@ -237,18 +257,38 @@ impl FromStr for VersionGlob {
 /// Why a version glob could not be parsed.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum VersionGlobError {
+    /// The glob string was empty.
     #[error("version glob `{value}` is empty")]
-    Empty { value: String },
+    Empty {
+        /// Rejected value.
+        value: String,
+    },
 
+    /// A dot left an empty segment, as in `19..*` or a trailing dot.
     #[error("version glob `{value}` has an empty segment")]
-    EmptySegment { value: String },
+    EmptySegment {
+        /// Rejected value.
+        value: String,
+    },
 
+    /// A segment is neither digits, `*` nor `?`.
     #[error(
         "version glob `{value}` has invalid segment `{segment}`: \
          expected digits, `*` or `?`"
     )]
-    InvalidSegment { value: String, segment: String },
+    InvalidSegment {
+        /// Rejected value.
+        value: String,
+        /// Offending segment.
+        segment: String,
+    },
 
+    /// A numeric segment does not fit a `u64`.
     #[error("version glob `{value}` has segment `{segment}` larger than 64 bits")]
-    SegmentOverflow { value: String, segment: String },
+    SegmentOverflow {
+        /// Rejected value.
+        value: String,
+        /// Offending segment.
+        segment: String,
+    },
 }

@@ -10,7 +10,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::config::{Config, ConfigError};
 use crate::repair::RepairOpts;
-use crate::runner::{Order, RunOpts};
+use crate::runner::{Order, Retention, RunOpts};
 use crate::scope::ScopeArgs;
 use crate::verify::VerifyOpts;
 
@@ -24,6 +24,7 @@ pub enum LogFormat {
     Json,
 }
 
+/// Parsed command line: one subcommand plus the flags shared by all of them.
 #[derive(Debug, Parser)]
 #[command(
     name = "cinc-mirror",
@@ -31,6 +32,7 @@ pub enum LogFormat {
     about = "Mirror Cinc packages to OCI registries and rsync targets"
 )]
 pub struct Cli {
+    /// Subcommand and its arguments; `main` dispatches on it.
     #[command(subcommand)]
     pub cmd: Command,
 
@@ -48,6 +50,7 @@ pub struct Cli {
     pub log_format: LogFormat,
 }
 
+/// The subcommand selected on the command line.
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Crawl upstream and publish every new artifact
@@ -68,21 +71,25 @@ pub enum Command {
     Prune(PruneArgs),
     /// Inspect and acknowledge integrity incidents
     Incidents {
+        /// The `incidents` subcommand to run.
         #[command(subcommand)]
         action: IncidentsCommand,
     },
     /// Manage the committed ledger
     Ledger {
+        /// The `ledger` subcommand to run.
         #[command(subcommand)]
         action: LedgerCommand,
     },
     /// Inspect configured targets
     Targets {
+        /// The `targets` subcommand to run.
         #[command(subcommand)]
         action: TargetsCommand,
     },
     /// Validate configuration
     Config {
+        /// The `config` subcommand to run.
         #[command(subcommand)]
         action: ConfigCommand,
     },
@@ -179,10 +186,14 @@ impl ScopeFilterArgs {
 /// Which grouping the text report highlights.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub enum PlanGrouping {
+    /// Group the summary by project.
     #[default]
     Project,
+    /// Group the summary by platform.
     Platform,
+    /// Group the summary by architecture.
     Arch,
+    /// Group the summary by target.
     Target,
 }
 
@@ -214,6 +225,14 @@ impl OrderChoice {
 }
 
 /// Queue and limit flags shared by `mirror` and `backfill`.
+// The flags are independent (`--gc-after --dry-run --json` is a valid
+// combination), so there is no smaller set of states for clap to derive.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap derives a flag only from a bool field; `--gc-after`, `--prune`, \
+              `--dry-run` and `--json` combine freely, so any enum would need a \
+              custom parser and would change the accepted command line"
+)]
 #[derive(Debug, Args)]
 pub struct RunArgs {
     /// Stop after this many artifacts
@@ -257,7 +276,11 @@ impl RunArgs {
             max_bytes: self.limit_bytes,
             order: self.order.to_order(),
             gc_after: self.gc_after,
-            prune: self.prune,
+            retention: if self.prune {
+                Retention::Selected
+            } else {
+                Retention::Keep
+            },
             dry_run: self.dry_run,
             ..RunOpts::default()
         }
@@ -349,6 +372,7 @@ impl RepairArgs {
 /// Arguments to `prune`.
 #[derive(Debug, Args)]
 pub struct PruneArgs {
+    /// Scope filters, resolved against the configuration before the crawl.
     #[command(flatten)]
     pub filters: ScopeFilterArgs,
 
@@ -391,9 +415,11 @@ fn parse_sample(raw: &str) -> Result<usize, String> {
 /// Arguments to `mirror`.
 #[derive(Debug, Args)]
 pub struct MirrorArgs {
+    /// Scope filters, resolved against the configuration before the run.
     #[command(flatten)]
     pub filters: ScopeFilterArgs,
 
+    /// Queue limits and output flags for the run.
     #[command(flatten)]
     pub run: RunArgs,
 }
@@ -401,9 +427,11 @@ pub struct MirrorArgs {
 /// Arguments to `backfill`: the mirror flags plus the stored resume cursor.
 #[derive(Debug, Args)]
 pub struct BackfillArgs {
+    /// Scope filters, resolved against the configuration before the run.
     #[command(flatten)]
     pub filters: ScopeFilterArgs,
 
+    /// Queue limits and output flags for the run.
     #[command(flatten)]
     pub run: RunArgs,
 }
@@ -431,16 +459,18 @@ fn parse_byte_size(raw: &str) -> Result<u64, String> {
         return Err("the size must be a finite, non-negative number".to_string());
     }
 
-    let multiplier: u64 = match unit.trim().to_ascii_lowercase().as_str() {
-        "" | "b" => 1,
-        "k" | "kb" => 1_000,
-        "kib" => 1_024,
-        "m" | "mb" => 1_000_000,
-        "mib" => 1_048_576,
-        "g" | "gb" => 1_000_000_000,
-        "gib" => 1_073_741_824,
-        "t" | "tb" => 1_000_000_000_000,
-        "tib" => 1_099_511_627_776,
+    // Multipliers are exact in `f64`: each is a power of ten below 2^53 or a
+    // power of two, so scaling the parsed amount loses nothing.
+    let multiplier: f64 = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1.0,
+        "k" | "kb" => 1_000.0,
+        "kib" => 1_024.0,
+        "m" | "mb" => 1_000_000.0,
+        "mib" => 1_048_576.0,
+        "g" | "gb" => 1_000_000_000.0,
+        "gib" => 1_073_741_824.0,
+        "t" | "tb" => 1_000_000_000_000.0,
+        "tib" => 1_099_511_627_776.0,
         _ => {
             return Err(
                 "expected B, KiB, MiB, GiB or TiB (decimal KB/MB/GB/TB also accepted)".to_string(),
@@ -448,16 +478,26 @@ fn parse_byte_size(raw: &str) -> Result<u64, String> {
         }
     };
 
-    let bytes = amount * multiplier as f64;
-    if !bytes.is_finite() || bytes > u64::MAX as f64 {
+    let bytes = amount * multiplier;
+    if !bytes.is_finite() || bytes > 18_446_744_073_709_551_616.0 {
         return Err("the size is too large".to_string());
     }
-    Ok(bytes.round() as u64)
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "`bytes` is finite and within `0.0..=2^64` after the check above, and \
+                  `round()` makes it integral; the single lossy value, `2^64`, is a \
+                  saturating float-to-int cast that yields `u64::MAX` without trapping"
+    )]
+    let bytes = bytes.round() as u64;
+    Ok(bytes)
 }
 
 /// Arguments to `plan`.
 #[derive(Debug, Args)]
 pub struct PlanArgs {
+    /// Scope filters, resolved against the configuration before planning.
     #[command(flatten)]
     pub filters: ScopeFilterArgs,
 
@@ -478,6 +518,7 @@ pub struct PlanArgs {
     pub record: bool,
 }
 
+/// Subcommands of `incidents`.
 #[derive(Debug, Subcommand)]
 pub enum IncidentsCommand {
     /// List incidents, open first and newest first
@@ -487,9 +528,13 @@ pub enum IncidentsCommand {
         json: bool,
     },
     /// Show one incident
-    Show { id: String },
+    Show {
+        /// Incident id, as listed by `incidents list`
+        id: String,
+    },
     /// Acknowledge an incident
     Ack {
+        /// Incident id, as listed by `incidents list`
         id: String,
         /// Move the descriptive tag to the replacement digest
         #[arg(long)]
@@ -500,6 +545,7 @@ pub enum IncidentsCommand {
     },
 }
 
+/// Subcommands of `ledger`.
 #[derive(Debug, Subcommand)]
 pub enum LedgerCommand {
     /// Rebuild ledger rows from an existing mirror
@@ -516,6 +562,7 @@ pub enum LedgerCommand {
     Export,
 }
 
+/// Subcommands of `targets`.
 #[derive(Debug, Subcommand)]
 pub enum TargetsCommand {
     /// List configured targets
@@ -524,6 +571,7 @@ pub enum TargetsCommand {
     Check,
 }
 
+/// Subcommands of `config`.
 #[derive(Debug, Subcommand)]
 pub enum ConfigCommand {
     /// Validate the configuration without network access

@@ -78,6 +78,7 @@ pub use git::{Lease, LeaseError, LeaseHolder, LedgerGitError, LEASE_REF};
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -125,7 +126,7 @@ const RUN_COLUMNS: &str = "run_id, effective_policy, \"order\", max_bytes, trans
 
 const CURSOR_COLUMNS: &str = "fingerprint, last_version, last_artifact_key, updated_at";
 
-/// One event kind, serialised as a stable snake_case string.
+/// One event kind, serialised as a stable `snake_case` string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
@@ -243,7 +244,7 @@ impl FromStr for EventKind {
 
 /// How far a publication to one target has progressed.
 ///
-/// The database stores the snake_case string; the known set is enforced here in
+/// The database stores the `snake_case` string; the known set is enforced here in
 /// Rust rather than with a SQL `CHECK`, so adding a state stays a code change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -889,7 +890,7 @@ impl Ledger {
     /// # Errors
     ///
     /// Returns [`LedgerError`] when the query fails.
-    pub fn incidents(&self, filter: IncidentFilter) -> Result<Vec<Incident>, LedgerError> {
+    pub fn incidents(&self, filter: &IncidentFilter) -> Result<Vec<Incident>, LedgerError> {
         let sql = format!(
             "SELECT {INCIDENT_COLUMNS} FROM incidents
              WHERE (?1 IS NULL OR state = ?1)
@@ -1172,7 +1173,9 @@ fn reduce(conn: &Connection, event: &Event) -> Result<(), LedgerError> {
         EventKind::RunStarted => reduce_run_started(conn, event),
         EventKind::RunFinished => reduce_run_finished(conn, event),
         EventKind::ArtifactSeen => reduce_artifact_seen(conn, event),
-        EventKind::DownloadStarted | EventKind::LeaseTakenOver => Ok(()),
+        // `download_started`, `lease_taken_over` and `prune_failed` are audit
+        // events: the event is the record, they write no row.
+        EventKind::DownloadStarted | EventKind::LeaseTakenOver | EventKind::PruneFailed => Ok(()),
         EventKind::Verified => reduce_verified(conn, event),
         EventKind::PublicationStarted => reduce_publication_started(conn, event),
         EventKind::Published => reduce_published(conn, event),
@@ -1188,7 +1191,6 @@ fn reduce(conn: &Connection, event: &Event) -> Result<(), LedgerError> {
             reduce_unrecoverable_incident(conn, event)
         }
         EventKind::Pruned => reduce_pruned(conn, event),
-        EventKind::PruneFailed => reduce_prune_failed(event),
         EventKind::HashChanged => reduce_hash_changed(conn, event),
         EventKind::IncidentOpened => reduce_incident_opened(conn, event),
         EventKind::IncidentAcked => reduce_incident_acked(conn, event),
@@ -1353,11 +1355,6 @@ fn reduce_pruned(conn: &Connection, event: &Event) -> Result<(), LedgerError> {
          WHERE artifact_key = ?2 AND target = ?3",
         params![ts_text(event.ts), key, target],
     )?;
-    Ok(())
-}
-
-/// `prune_failed` is an audit event: it writes no row, the event is the record.
-fn reduce_prune_failed(_event: &Event) -> Result<(), LedgerError> {
     Ok(())
 }
 
@@ -1844,7 +1841,7 @@ fn incident_id_for(kind: &str, key: Option<&str>, old: Option<&str>, new: Option
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {
-        hex.push_str(&format!("{byte:02x}"));
+        write!(hex, "{byte:02x}").expect("writing into a String cannot fail");
     }
     format!("{kind}-{}", &hex[..16])
 }
@@ -2252,14 +2249,14 @@ mod millis {
     use chrono::{DateTime, SecondsFormat, Utc};
     use serde::{Deserialize, Deserializer, Serializer};
 
-    pub fn serialize<S>(value: &DateTime<Utc>, serializer: S) -> Result<S::Ok, S::Error>
+    pub(super) fn serialize<S>(value: &DateTime<Utc>, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
         serializer.serialize_str(&value.to_rfc3339_opts(SecondsFormat::Millis, true))
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<DateTime<Utc>, D::Error>
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<DateTime<Utc>, D::Error>
     where
         D: Deserializer<'de>,
     {

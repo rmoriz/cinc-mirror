@@ -36,7 +36,7 @@ use sha2::{Digest, Sha256};
 
 /// How the mock registry authenticates requests.
 #[derive(Debug, Clone)]
-pub enum MockAuth {
+pub(crate) enum MockAuth {
     /// No credentials are required; every route answers.
     Anonymous,
     /// `GET /v2/` answers 401 with a bearer challenge; a token from `/token` is
@@ -55,7 +55,7 @@ impl MockAuth {
 
 /// One manifest stored by the mock.
 #[derive(Debug, Clone)]
-pub struct StoredManifest {
+pub(crate) struct StoredManifest {
     /// Exact bytes that arrived.
     pub bytes: Vec<u8>,
     /// Digest the mock reported in `Docker-Content-Digest`.
@@ -64,7 +64,7 @@ pub struct StoredManifest {
 
 /// All state and counters behind one running mock.
 #[derive(Debug)]
-pub struct MockState {
+pub(crate) struct MockState {
     base_url: String,
     auth: MockAuth,
     port: u16,
@@ -141,7 +141,9 @@ impl MockState {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|error| error.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn authorization(headers: &HeaderMap) -> Option<&str> {
@@ -179,7 +181,10 @@ fn challenge(state: &MockState, repo: &str, actions: &str) -> Response {
 
 // The error is a ready 401 response, which axum's `Response` makes large; the
 // mock hands it straight back to the caller without boxing.
-#[allow(clippy::result_large_err)]
+#[expect(
+    clippy::result_large_err,
+    reason = "the error is a ready 401 response, cheaper to move than to box"
+)]
 fn authorize(
     state: &MockState,
     headers: &HeaderMap,
@@ -308,8 +313,8 @@ async fn v2(
         }
         return match method {
             Method::PUT => put_manifest(&state, repo, reference, &body),
-            Method::GET => manifest_response(&state, repo, reference, false),
-            Method::HEAD => manifest_response(&state, repo, reference, true),
+            Method::GET => manifest_response(&state, repo, reference, ManifestBody::WithBytes),
+            Method::HEAD => manifest_response(&state, repo, reference, ManifestBody::HeadersOnly),
             Method::DELETE => delete_manifest(&state, repo, reference),
             _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
         };
@@ -484,11 +489,24 @@ fn put_manifest(state: &Arc<MockState>, repo: &str, reference: &str, body: &[u8]
         .into_response()
 }
 
+/// Which half of a manifest the mock answers with.
+///
+/// A `HEAD` request must answer with the headers alone, a `GET` with headers
+/// and bytes; the two are otherwise identical, so the decision is named here
+/// rather than passed as a bare `bool`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManifestBody {
+    /// Headers only, as `HEAD /v2/<name>/manifests/<reference>` must answer.
+    HeadersOnly,
+    /// Headers followed by the stored bytes, as `GET` answers.
+    WithBytes,
+}
+
 fn manifest_response(
     state: &Arc<MockState>,
     repo: &str,
     reference: &str,
-    head_only: bool,
+    body: ManifestBody,
 ) -> Response {
     let manifests = lock(&state.manifests);
     let manifest = manifests
@@ -519,7 +537,7 @@ fn manifest_response(
         manifest.bytes.len().to_string().parse().expect("header"),
     );
 
-    if head_only {
+    if body == ManifestBody::HeadersOnly {
         if lock(&state.headerless_heads).contains(&(repo.to_string(), reference.to_string())) {
             headers.remove("docker-content-digest");
         }
@@ -602,7 +620,7 @@ fn tags_list(state: &Arc<MockState>, repo: &str, query: Option<&str>) -> Respons
 }
 
 /// A running mock registry on a loopback port.
-pub struct MockRegistry {
+pub(crate) struct MockRegistry {
     base_url: String,
     state: Arc<MockState>,
     handle: tokio::task::JoinHandle<()>,
@@ -616,7 +634,7 @@ impl Drop for MockRegistry {
 
 impl MockRegistry {
     /// Start a registry with the given authentication behaviour.
-    pub async fn start(auth: MockAuth) -> Self {
+    pub(crate) async fn start(auth: MockAuth) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind mock registry");
@@ -653,7 +671,7 @@ impl MockRegistry {
     }
 
     /// The registry as it appears in configuration: `host:port`.
-    pub fn registry_name(&self) -> String {
+    pub(crate) fn registry_name(&self) -> String {
         self.base_url
             .strip_prefix("http://")
             .unwrap_or(&self.base_url)
@@ -661,31 +679,31 @@ impl MockRegistry {
     }
 
     /// Base URL of the mock.
-    pub fn base_url(&self) -> &str {
+    pub(crate) fn base_url(&self) -> &str {
         &self.base_url
     }
 
     /// Port the mock listens on.
-    pub fn port(&self) -> u16 {
+    pub(crate) fn port(&self) -> u16 {
         self.state.port
     }
 
     /// Store a blob as if a previous run had uploaded it; returns its digest.
-    pub fn put_blob(&self, repo: &str, bytes: &[u8]) -> String {
+    pub(crate) fn put_blob(&self, repo: &str, bytes: &[u8]) -> String {
         let digest = sha256_digest(bytes);
         lock(&self.state.blobs).insert((repo.to_string(), digest.clone()), bytes.to_vec());
         digest
     }
 
     /// Read back a stored blob.
-    pub fn blob(&self, repo: &str, digest: &str) -> Option<Vec<u8>> {
+    pub(crate) fn blob(&self, repo: &str, digest: &str) -> Option<Vec<u8>> {
         lock(&self.state.blobs)
             .get(&(repo.to_string(), digest.to_string()))
             .cloned()
     }
 
     /// Store a manifest directly, as if a previous run had written it.
-    pub fn store_manifest(&self, repo: &str, reference: &str, bytes: &[u8]) -> String {
+    pub(crate) fn store_manifest(&self, repo: &str, reference: &str, bytes: &[u8]) -> String {
         let digest = sha256_digest(bytes);
         lock(&self.state.manifests).insert(
             (repo.to_string(), reference.to_string()),
@@ -698,131 +716,133 @@ impl MockRegistry {
     }
 
     /// Read back a stored manifest.
-    pub fn manifest(&self, repo: &str, reference: &str) -> Option<StoredManifest> {
+    pub(crate) fn manifest(&self, repo: &str, reference: &str) -> Option<StoredManifest> {
         lock(&self.state.manifests)
             .get(&(repo.to_string(), reference.to_string()))
             .cloned()
     }
 
     /// Number of `PATCH` requests seen.
-    pub fn patch_count(&self) -> usize {
+    pub(crate) fn patch_count(&self) -> usize {
         self.state.patches.load(Ordering::SeqCst)
     }
 
     /// Body size of every `PATCH` request, in arrival order.
-    pub fn patch_sizes(&self) -> Vec<usize> {
+    pub(crate) fn patch_sizes(&self) -> Vec<usize> {
         lock(&self.state.patch_sizes).clone()
     }
 
     /// Number of `POST .../blobs/uploads/` requests seen.
-    pub fn upload_starts(&self) -> usize {
+    pub(crate) fn upload_starts(&self) -> usize {
         self.state.upload_starts.load(Ordering::SeqCst)
     }
 
     /// Number of uploads finalised with `PUT ...?digest=`.
-    pub fn upload_completes(&self) -> usize {
+    pub(crate) fn upload_completes(&self) -> usize {
         self.state.upload_completes.load(Ordering::SeqCst)
     }
 
     /// Number of token endpoint hits.
-    pub fn token_requests(&self) -> usize {
+    pub(crate) fn token_requests(&self) -> usize {
         self.state.token_requests.load(Ordering::SeqCst)
     }
 
     /// Scope parameter of every token request, in arrival order.
-    pub fn token_scopes(&self) -> Vec<String> {
+    pub(crate) fn token_scopes(&self) -> Vec<String> {
         lock(&self.state.token_scopes).clone()
     }
 
     /// Service parameter of every token request, in arrival order.
-    pub fn token_services(&self) -> Vec<String> {
+    pub(crate) fn token_services(&self) -> Vec<String> {
         lock(&self.state.token_services).clone()
     }
 
     /// `Authorization` header of every token request, in arrival order.
-    pub fn token_basic_headers(&self) -> Vec<Option<String>> {
+    pub(crate) fn token_basic_headers(&self) -> Vec<Option<String>> {
         lock(&self.state.token_basic_headers).clone()
     }
 
     /// Number of manifest `PUT` requests seen, including injected failures.
-    pub fn manifest_put_count(&self) -> usize {
+    pub(crate) fn manifest_put_count(&self) -> usize {
         self.state.manifest_puts.load(Ordering::SeqCst)
     }
 
     /// Number of `HEAD` blob requests seen.
-    pub fn blob_head_count(&self) -> usize {
+    pub(crate) fn blob_head_count(&self) -> usize {
         self.state.blob_heads.load(Ordering::SeqCst)
     }
 
     /// Make every `PATCH` handler wait before answering.
-    pub fn stall_patches_for(&self, duration: Duration) {
-        self.state
-            .stall_patch
-            .store(duration.as_millis() as u64, Ordering::SeqCst);
+    pub(crate) fn stall_patches_for(&self, duration: Duration) {
+        self.state.stall_patch.store(
+            u64::try_from(duration.as_millis()).expect("stall duration fits in u64"),
+            Ordering::SeqCst,
+        );
     }
 
     /// Make every `PATCH` send its headers and then stall the response body.
-    pub fn stall_patch_bodies_for(&self, duration: Duration) {
-        self.state
-            .stall_patch_body
-            .store(duration.as_millis() as u64, Ordering::SeqCst);
+    pub(crate) fn stall_patch_bodies_for(&self, duration: Duration) {
+        self.state.stall_patch_body.store(
+            u64::try_from(duration.as_millis()).expect("stall duration fits in u64"),
+            Ordering::SeqCst,
+        );
     }
 
     /// Fail the next `count` manifest writes with HTTP 500.
-    pub fn fail_manifest_puts(&self, count: usize) {
+    pub(crate) fn fail_manifest_puts(&self, count: usize) {
         self.state
             .manifest_put_failures
             .store(count, Ordering::SeqCst);
     }
 
     /// Number of manifest `DELETE` requests that removed something.
-    pub fn delete_count(&self) -> usize {
+    pub(crate) fn delete_count(&self) -> usize {
         self.state.manifest_deletes.load(Ordering::SeqCst)
     }
 
     /// Answer `405 UNSUPPORTED` to every manifest `DELETE`.
-    pub fn answer_405(&self) {
+    pub(crate) fn answer_405(&self) {
         self.state.answer_405.store(1, Ordering::SeqCst);
     }
 
     /// Answer the next manifest `DELETE` with `status`, then accept again.
-    pub fn fail_deletes_with(&self, status: u16) {
+    pub(crate) fn fail_deletes_with(&self, status: u16) {
         self.state.fail_deletes.store(status, Ordering::SeqCst);
     }
 
     /// Answer every manifest `DELETE` with `status`.
-    pub fn fail_all_deletes_with(&self, status: u16) {
+    pub(crate) fn fail_all_deletes_with(&self, status: u16) {
         self.state.fail_all_deletes.store(status, Ordering::SeqCst);
     }
 
     /// Answer manifest `HEAD`s for `repo` at `reference` with `200` but no
     /// `Docker-Content-Digest` header, for good.
-    pub fn omit_head_digest_for(&self, repo: &str, reference: &str) {
+    pub(crate) fn omit_head_digest_for(&self, repo: &str, reference: &str) {
         lock(&self.state.headerless_heads).insert((repo.to_string(), reference.to_string()));
     }
 
     /// Answer every manifest `DELETE` below `repo` with `403 FORBIDDEN`.
-    pub fn deny_deletes(&self, repo: &str) {
+    pub(crate) fn deny_deletes(&self, repo: &str) {
         lock(&self.state.denied_repos).insert(repo.to_string());
     }
 
     /// Number of manifest `DELETE` requests seen, successful or not.
-    pub fn delete_attempts(&self) -> usize {
+    pub(crate) fn delete_attempts(&self) -> usize {
         self.state.manifest_delete_attempts.load(Ordering::SeqCst)
     }
 
     /// Accept a bearer token the test invents, for a pre-issued token.
-    pub fn allow_token(&self, token: &str) {
+    pub(crate) fn allow_token(&self, token: &str) {
         lock(&self.state.tokens).insert(token.to_string());
     }
 
     /// Every `(method, path)` seen, in arrival order.
-    pub fn request_log(&self) -> Vec<(String, String)> {
+    pub(crate) fn request_log(&self) -> Vec<(String, String)> {
         lock(&self.state.requests).clone()
     }
 
     /// `Authorization` header of every `/v2` request, in arrival order.
-    pub fn authorizations(&self) -> Vec<Option<String>> {
+    pub(crate) fn authorizations(&self) -> Vec<Option<String>> {
         lock(&self.state.authorizations).clone()
     }
 }

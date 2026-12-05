@@ -93,7 +93,9 @@ impl MockState {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|error| error.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn header_value(headers: &HeaderMap, name: header::HeaderName) -> Option<String> {
@@ -317,7 +319,7 @@ fn delete(state: &Arc<MockState>, package: &str, id: u64) -> Response {
 }
 
 /// A running mock packages API on a loopback port.
-pub struct MockPackages {
+pub(crate) struct MockPackages {
     base_url: String,
     state: Arc<MockState>,
     handle: tokio::task::JoinHandle<()>,
@@ -331,7 +333,7 @@ impl Drop for MockPackages {
 
 impl MockPackages {
     /// Start a mock on a free loopback port.
-    pub async fn start() -> Self {
+    pub(crate) async fn start() -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind mock packages api");
@@ -363,7 +365,7 @@ impl MockPackages {
     }
 
     /// Base URL of the mock, as handed to the client.
-    pub fn base_url(&self) -> &str {
+    pub(crate) fn base_url(&self) -> &str {
         &self.base_url
     }
 
@@ -371,42 +373,47 @@ impl MockPackages {
     ///
     /// Unmarked owners are users, and each owner only answers under its own
     /// route: `/users/` `404`s for an organisation, `/orgs/` for a user.
-    pub fn owner_is_org(&self, owner: &str) {
+    pub(crate) fn owner_is_org(&self, owner: &str) {
         lock(&self.state.orgs).insert(owner.to_string());
     }
 
     /// Answer `403` to every request, echoing the `Authorization` header.
-    pub fn deny(&self) {
+    pub(crate) fn deny(&self) {
         self.state.deny.store(true, Ordering::SeqCst);
     }
 
     /// Stop sending `Link` headers, so only client-side paging advances.
-    pub fn omit_links(&self) {
+    pub(crate) fn omit_links(&self) {
         self.state.omit_links.store(true, Ordering::SeqCst);
     }
 
     /// Answer every request with `status`.
-    pub fn fail_with(&self, status: u16) {
+    pub(crate) fn fail_with(&self, status: u16) {
         self.state.failure.store(status, Ordering::SeqCst);
     }
 
     /// Answer the next version `DELETE` with `status`, then delete again.
-    pub fn fail_deletes_with(&self, status: u16) {
+    pub(crate) fn fail_deletes_with(&self, status: u16) {
         self.state.delete_failure.store(status, Ordering::SeqCst);
     }
 
     /// Register a package without any version.
-    pub fn add_package(&self, package: &str) {
+    pub(crate) fn add_package(&self, package: &str) {
         lock(&self.state.packages).insert(package.to_string());
     }
 
     /// Store a version of `package`; returns its id.
-    pub fn seed_version(&self, package: &str, tags: &[&str], created: DateTime<Utc>) -> u64 {
+    pub(crate) fn seed_version(&self, package: &str, tags: &[&str], created: DateTime<Utc>) -> u64 {
         self.seed_version_raw(package, tags, Some(&created.to_rfc3339()))
     }
 
     /// Store a version with the raw `created_at` string GitHub would send.
-    pub fn seed_version_raw(&self, package: &str, tags: &[&str], created: Option<&str>) -> u64 {
+    pub(crate) fn seed_version_raw(
+        &self,
+        package: &str,
+        tags: &[&str],
+        created: Option<&str>,
+    ) -> u64 {
         let id = self.state.next_id.fetch_add(1, Ordering::SeqCst);
         lock(&self.state.packages).insert(package.to_string());
         lock(&self.state.versions)
@@ -421,7 +428,7 @@ impl MockPackages {
     }
 
     /// Tags seeded for `package`, newest version first.
-    pub fn versions_for(&self, package: &str) -> Vec<String> {
+    pub(crate) fn versions_for(&self, package: &str) -> Vec<String> {
         let mut seeded = lock(&self.state.versions)
             .get(package)
             .cloned()
@@ -434,27 +441,27 @@ impl MockPackages {
     }
 
     /// Ids of the versions that a `DELETE` actually removed, in arrival order.
-    pub fn deleted(&self) -> Vec<u64> {
+    pub(crate) fn deleted(&self) -> Vec<u64> {
         lock(&self.state.deleted).clone()
     }
 
     /// Every `(method, path)` seen, in arrival order.
-    pub fn request_log(&self) -> Vec<(String, String)> {
+    pub(crate) fn request_log(&self) -> Vec<(String, String)> {
         lock(&self.state.requests).clone()
     }
 
     /// `Authorization` header of every request, in arrival order.
-    pub fn authorizations(&self) -> Vec<Option<String>> {
+    pub(crate) fn authorizations(&self) -> Vec<Option<String>> {
         lock(&self.state.authorizations).clone()
     }
 
     /// `Accept` header of every request, in arrival order.
-    pub fn accepts(&self) -> Vec<Option<String>> {
+    pub(crate) fn accepts(&self) -> Vec<Option<String>> {
         lock(&self.state.accepts).clone()
     }
 
     /// `User-Agent` header of every request, in arrival order.
-    pub fn user_agents(&self) -> Vec<Option<String>> {
+    pub(crate) fn user_agents(&self) -> Vec<Option<String>> {
         lock(&self.state.user_agents).clone()
     }
 }

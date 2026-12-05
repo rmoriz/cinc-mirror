@@ -17,7 +17,7 @@ use unftp_core::storage::{
 
 /// Metadata for one file below the test root.
 #[derive(Debug, Clone)]
-pub struct FsMetadata {
+pub(crate) struct FsMetadata {
     len: u64,
     is_dir: bool,
     modified: SystemTime,
@@ -65,12 +65,12 @@ impl Metadata for FsMetadata {
 
 /// A read-only filesystem backend rooted at a temporary directory.
 #[derive(Debug, Clone)]
-pub struct ReadOnlyFs {
+pub(crate) struct ReadOnlyFs {
     root: PathBuf,
 }
 
 impl ReadOnlyFs {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
+    pub(crate) fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
     }
 
@@ -81,8 +81,10 @@ impl ReadOnlyFs {
         for component in path.components() {
             match component {
                 Component::Normal(part) => full.push(part),
-                Component::ParentDir => {}
-                Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+                Component::ParentDir
+                | Component::CurDir
+                | Component::RootDir
+                | Component::Prefix(_) => {}
             }
         }
         full
@@ -208,7 +210,7 @@ impl StorageBackend<DefaultUser> for ReadOnlyFs {
 }
 
 /// A running anonymous FTP server over a temporary directory.
-pub struct FtpServer {
+pub(crate) struct FtpServer {
     pub port: u16,
     handle: tokio::task::JoinHandle<()>,
 }
@@ -228,7 +230,7 @@ fn free_port() -> u16 {
 }
 
 /// Start a libunftp server serving `root` on a loopback-only free port.
-pub async fn start_ftp(root: impl Into<PathBuf>) -> FtpServer {
+pub(crate) async fn start_ftp(root: impl Into<PathBuf>) -> FtpServer {
     let port = free_port();
     let root = root.into();
     let server = libunftp::ServerBuilder::<ReadOnlyFs, DefaultUser>::new(Box::new(move || {

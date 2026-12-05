@@ -13,7 +13,9 @@ use cinc_mirror::store::{Store, StoreError};
 
 fn bytes(seed: u8, len: usize) -> Vec<u8> {
     (0..len)
-        .map(|index| seed.wrapping_add((index % 251) as u8))
+        .map(|index| {
+            seed.wrapping_add(u8::try_from(index % 251).expect("pattern byte stays in range"))
+        })
         .collect()
 }
 

@@ -44,7 +44,13 @@ fn write_temp(contents: &[u8]) -> (tempfile::TempDir, std::path::PathBuf) {
 /// `digest` 0.11 no longer renders its output array with `{:x}`, so the
 /// independently computed reference is spelled out here.
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    use std::fmt::Write as _;
+
+    let mut rendered = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(rendered, "{byte:02x}").expect("writing into a String cannot fail");
+    }
+    rendered
 }
 
 #[test]
@@ -70,20 +76,25 @@ fn hash_file_matches_hash_reader() {
 #[test]
 fn streams_files_larger_than_one_buffer() {
     let contents: Vec<u8> = (0..(1024 * 1024 + 12_345))
-        .map(|index| (index % 251) as u8)
+        .map(|index| u8::try_from(index % 251).expect("pattern byte stays in range"))
         .collect();
     let expected = hex(&Sha256::digest(&contents));
 
     let (_dir, path) = write_temp(&contents);
     let hashes = hash_file(&path).expect("hash file");
 
-    assert_eq!(hashes.size, contents.len() as u64);
+    assert_eq!(
+        hashes.size,
+        u64::try_from(contents.len()).expect("size fits in u64")
+    );
     assert_eq!(hashes.sha256, expected);
 }
 
 #[test]
 fn resumable_hasher_continues_from_a_prefix() {
-    let contents: Vec<u8> = (0..300_000).map(|index| (index % 241) as u8).collect();
+    let contents: Vec<u8> = (0..300_000)
+        .map(|index| u8::try_from(index % 241).expect("pattern byte stays in range"))
+        .collect();
     let split = 123_457;
     let (_dir, path) = write_temp(&contents);
 

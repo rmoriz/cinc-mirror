@@ -102,6 +102,45 @@ impl Order {
     }
 }
 
+/// Whether, and how far, the retention pass runs at the end of a run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Retention {
+    /// Keep every publication.
+    #[default]
+    Keep,
+    /// Delete the publications the policy no longer selects.
+    Selected,
+    /// Also empty the packages of projects no policy names any more. The
+    /// command layer picks this when neither a project nor a version filter
+    /// narrows the run.
+    Everything,
+}
+
+impl Retention {
+    /// Whether the pass runs at all.
+    fn wanted(self) -> bool {
+        !matches!(self, Self::Keep)
+    }
+
+    /// Whether the pass also empties packages of unconfigured projects.
+    fn sweeps_orphans(self) -> bool {
+        matches!(self, Self::Everything)
+    }
+
+    /// Widen a pass that is on to the packages of unnamed projects.
+    ///
+    /// A sweep request without a pass stays inert: `--prune` or the configured
+    /// `[retention] prune` has to turn the pass on first, so this is a no-op on
+    /// [`Retention::Keep`].
+    #[must_use]
+    pub fn with_orphans(self) -> Self {
+        match self {
+            Self::Keep => Self::Keep,
+            Self::Selected | Self::Everything => Self::Everything,
+        }
+    }
+}
+
 /// Per-run options, applied on top of the configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunOpts {
@@ -114,13 +153,9 @@ pub struct RunOpts {
     pub order: Order,
     /// Delete each blob once every enabled target reports success.
     pub gc_after: bool,
-    /// Delete publications the policy no longer selects at the end of the run;
-    /// a `[retention] prune` in the configuration is ORed in by [`run`].
-    pub prune: bool,
-    /// Also delete packages of projects no policy names any more. The command
-    /// layer sets it when neither a project nor a version filter narrows the
-    /// run.
-    pub sweep_orphans: bool,
+    /// Whether the retention pass runs and how far it reaches; a
+    /// `[retention] prune` in the configuration is `ORed` in by [`run`].
+    pub retention: Retention,
     /// Plan and count without downloading, publishing or writing events.
     pub dry_run: bool,
     /// Start the queue just after this artifact key and wrap around. A backfill
@@ -293,6 +328,60 @@ enum PublishResult {
     Conflict { new: bool },
 }
 
+/// What the target already holds under the artifact's reference.
+enum Held {
+    /// Nothing, so the artifact can be uploaded.
+    Absent,
+    /// The exact digest; only the publication row was missing.
+    SameBytes,
+    /// Different bytes; a tag conflict incident was opened.
+    Conflict {
+        /// Whether the incident is new.
+        new: bool,
+    },
+    /// The probe failed and was reported.
+    Failed,
+}
+
+/// What making sure the blob is on disk produced.
+enum Fetched {
+    /// The verified blob is in the store.
+    Ready {
+        /// Whether this call downloaded the blob.
+        downloaded: bool,
+        /// Bytes transferred by this call.
+        bytes: u64,
+    },
+    /// The artifact cannot be published; the report is already final.
+    Reported(ArtifactReport),
+}
+
+/// What one download attempt produced.
+enum Downloaded {
+    /// The verified bytes are committed to the store.
+    Committed {
+        /// Bytes transferred by this call.
+        bytes: u64,
+    },
+    /// Upstream no longer serves the payload; an incident records the hole.
+    Gone(ArtifactReport),
+    /// The download failed; the next run retries it.
+    Failed(ArtifactReport),
+}
+
+/// What a publication round produced.
+#[derive(Debug, Default)]
+struct PublishLog {
+    /// Target names that hold the artifact now.
+    holders: Vec<String>,
+    /// Targets that took the bytes in this run.
+    published: usize,
+    /// Targets that refused them.
+    failed: usize,
+    /// Incidents a tag conflict opened.
+    incidents: usize,
+}
+
 /// Per-run state shared by the worker pool.
 struct Job<'a> {
     ctx: &'a Ctx,
@@ -321,7 +410,7 @@ impl Job<'_> {
                 // The canonical name keeps the old bytes until a human acks the
                 // incident, so the replacement is only ever published under the
                 // suffixed name.
-                artifact = artifact.with_superseded(true);
+                artifact = artifact.mark_superseded();
             }
             Classification::New => {
                 self.append(
@@ -344,151 +433,15 @@ impl Job<'_> {
             Classification::Retry | Classification::Satisfied | Classification::Skip => {}
         }
 
-        let mut downloaded = false;
-        let mut bytes = 0_u64;
-        let known_local = self
-            .snapshot
-            .local
-            .get(&artifact.key())
-            .copied()
-            .unwrap_or(false);
-
-        if !self.ctx.store.has(&artifact.sha256) {
-            self.append(
-                Event::new(
-                    self.ctx.run_id.clone(),
-                    self.seq.next(),
-                    Utc::now(),
-                    EventKind::DownloadStarted,
-                )
-                .with_artifact(artifact.key())
-                .with_detail(json!({
-                    "upstream_path": artifact.rsync_relpath(),
-                    "expected_sha256": artifact.sha256,
-                })),
-            )
-            .await?;
-
-            let permit = self.acquire_download().await?;
-            let partial = self.ctx.store.partial_path(&artifact.sha256)?;
-            let result = self
-                .ctx
-                .source
-                .download_with_rate(
-                    &artifact.rsync_relpath(),
-                    &partial,
-                    &expected_hashes(&artifact),
-                    Some(self.ctx.rate.as_ref()),
-                )
-                .await;
-            drop(permit);
-
-            match result {
-                Ok(outcome) => {
-                    self.ctx.store.commit(&artifact.sha256, &partial)?;
-                    downloaded = true;
-                    bytes = outcome.hashes.size.saturating_sub(outcome.resumed_from);
-                    tracing::info!(
-                        artifact = %artifact.key(),
-                        bytes,
-                        resumed_from = outcome.resumed_from,
-                        transport = %outcome.transport,
-                        "verified download"
-                    );
-                    self.append(verified_event(
-                        self.ctx,
-                        self.seq.next(),
-                        &artifact,
-                        Some(outcome.hashes.size),
-                    ))
-                    .await?;
-                }
-                Err(error) if error.is_not_found() => {
-                    // Upstream lists a payload it no longer serves. One
-                    // deduplicated incident records the hole; a later run tries
-                    // again because the row stays unsatisfied, but the run does
-                    // not fail on it once the incident is known.
-                    let new = self
-                        .open_incident(&artifact, &artifact.sha256, IncidentKind::Unrecoverable)
-                        .await?;
-                    tracing::warn!(
-                        artifact = %artifact.key(),
-                        %error,
-                        "payload gone upstream; incident recorded"
-                    );
-                    return Ok(ArtifactReport {
-                        key: artifact.key(),
-                        version: artifact.version.clone(),
-                        sha256: artifact.sha256.clone(),
-                        downloaded: false,
-                        bytes: 0,
-                        published: 0,
-                        failed: 0,
-                        unrecoverable: 1,
-                        incidents: incidents + usize::from(new),
-                        incidents_unrecoverable: usize::from(new),
-                        fully_published: false,
-                    });
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        artifact = %artifact.key(),
-                        %error,
-                        "download failed; the next run retries it"
-                    );
-                    return Ok(ArtifactReport {
-                        key: artifact.key(),
-                        version: artifact.version.clone(),
-                        sha256: artifact.sha256.clone(),
-                        downloaded: false,
-                        bytes: 0,
-                        published: 0,
-                        failed: 1,
-                        unrecoverable: 0,
-                        incidents,
-                        incidents_unrecoverable: incidents,
-                        fully_published: false,
-                    });
-                }
-            }
-        } else if !known_local {
-            // A previous run committed the blob but stopped before recording it
-            // (or a gc was followed by a manual re-fetch). The store name is the
-            // proof, so only the ledger flag needs repairing.
-            let size = std::fs::metadata(self.ctx.store.path(&artifact.sha256)?)
-                .ok()
-                .map(|metadata| metadata.len());
-            self.append(verified_event(self.ctx, self.seq.next(), &artifact, size))
-                .await?;
-        }
+        let (downloaded, bytes) = match self.fetch(&artifact, incidents).await? {
+            Fetched::Ready { downloaded, bytes } => (downloaded, bytes),
+            Fetched::Reported(report) => return Ok(report),
+        };
 
         self.ensure_target_usable().await?;
 
         let blob = self.ctx.store.path(&artifact.sha256)?;
-        let mut published_now: Vec<String> = Vec::new();
-        let mut published = 0;
-        let mut failed = 0;
-
-        for target in self.ctx.targets.all() {
-            let name = target.name().to_string();
-            if self.snapshot.is_published(&artifact.key(), &name) {
-                published_now.push(name);
-                continue;
-            }
-
-            match self.publish_one(&artifact, target.as_ref(), &blob).await? {
-                PublishResult::Published => {
-                    published += 1;
-                    published_now.push(name);
-                }
-                PublishResult::Failed => failed += 1,
-                PublishResult::Conflict { new } => {
-                    if new {
-                        incidents += 1;
-                    }
-                }
-            }
-        }
+        let log = self.publish_all(&artifact, &blob).await?;
 
         Ok(ArtifactReport {
             key: artifact.key(),
@@ -496,13 +449,189 @@ impl Job<'_> {
             sha256: artifact.sha256.clone(),
             downloaded,
             bytes,
-            published,
-            failed,
+            published: log.published,
+            failed: log.failed,
             unrecoverable: 0,
-            incidents,
+            incidents: incidents + log.incidents,
             incidents_unrecoverable: 0,
-            fully_published: failed == 0 && published_now.len() == self.targets.len(),
+            fully_published: log.failed == 0 && log.holders.len() == self.targets.len(),
         })
+    }
+
+    /// Make sure the verified blob is in the store, downloading it if needed.
+    ///
+    /// [`Fetched::Reported`] carries the finished report of an artifact that
+    /// cannot be published: the payload is gone upstream or the download failed.
+    async fn fetch(&self, artifact: &Artifact, incidents: usize) -> Result<Fetched, RunError> {
+        if !self.ctx.store.has(&artifact.sha256) {
+            return match self.download(artifact, incidents).await? {
+                Downloaded::Committed { bytes } => Ok(Fetched::Ready {
+                    downloaded: true,
+                    bytes,
+                }),
+                Downloaded::Gone(report) | Downloaded::Failed(report) => {
+                    Ok(Fetched::Reported(report))
+                }
+            };
+        }
+
+        let known_local = self
+            .snapshot
+            .local
+            .get(&artifact.key())
+            .copied()
+            .unwrap_or(false);
+        if !known_local {
+            // A previous run committed the blob but stopped before recording it
+            // (or a gc was followed by a manual re-fetch). The store name is the
+            // proof, so only the ledger flag needs repairing.
+            let size = std::fs::metadata(self.ctx.store.path(&artifact.sha256)?)
+                .ok()
+                .map(|metadata| metadata.len());
+            self.append(verified_event(self.ctx, self.seq.next(), artifact, size))
+                .await?;
+        }
+
+        Ok(Fetched::Ready {
+            downloaded: false,
+            bytes: 0,
+        })
+    }
+
+    /// Download the blob from upstream and commit it to the store.
+    async fn download(
+        &self,
+        artifact: &Artifact,
+        incidents: usize,
+    ) -> Result<Downloaded, RunError> {
+        self.append(
+            Event::new(
+                self.ctx.run_id.clone(),
+                self.seq.next(),
+                Utc::now(),
+                EventKind::DownloadStarted,
+            )
+            .with_artifact(artifact.key())
+            .with_detail(json!({
+                "upstream_path": artifact.rsync_relpath(),
+                "expected_sha256": artifact.sha256,
+            })),
+        )
+        .await?;
+
+        let permit = self.acquire_download().await?;
+        let partial = self.ctx.store.partial_path(&artifact.sha256)?;
+        let result = self
+            .ctx
+            .source
+            .download_with_rate(
+                &artifact.rsync_relpath(),
+                &partial,
+                &expected_hashes(artifact),
+                Some(self.ctx.rate.as_ref()),
+            )
+            .await;
+        drop(permit);
+
+        match result {
+            Ok(outcome) => {
+                self.ctx.store.commit(&artifact.sha256, &partial)?;
+                let bytes = outcome.hashes.size.saturating_sub(outcome.resumed_from);
+                tracing::info!(
+                    artifact = %artifact.key(),
+                    bytes,
+                    resumed_from = outcome.resumed_from,
+                    transport = %outcome.transport,
+                    "verified download"
+                );
+                self.append(verified_event(
+                    self.ctx,
+                    self.seq.next(),
+                    artifact,
+                    Some(outcome.hashes.size),
+                ))
+                .await?;
+                Ok(Downloaded::Committed { bytes })
+            }
+            Err(error) if error.is_not_found() => {
+                // Upstream lists a payload it no longer serves. One
+                // deduplicated incident records the hole; a later run tries
+                // again because the row stays unsatisfied, but the run does
+                // not fail on it once the incident is known.
+                let new = self
+                    .open_incident(artifact, &artifact.sha256, IncidentKind::Unrecoverable)
+                    .await?;
+                tracing::warn!(
+                    artifact = %artifact.key(),
+                    %error,
+                    "payload gone upstream; incident recorded"
+                );
+                Ok(Downloaded::Gone(ArtifactReport {
+                    key: artifact.key(),
+                    version: artifact.version.clone(),
+                    sha256: artifact.sha256.clone(),
+                    downloaded: false,
+                    bytes: 0,
+                    published: 0,
+                    failed: 0,
+                    unrecoverable: 1,
+                    incidents: incidents + usize::from(new),
+                    incidents_unrecoverable: usize::from(new),
+                    fully_published: false,
+                }))
+            }
+            Err(error) => {
+                tracing::warn!(
+                    artifact = %artifact.key(),
+                    %error,
+                    "download failed; the next run retries it"
+                );
+                Ok(Downloaded::Failed(ArtifactReport {
+                    key: artifact.key(),
+                    version: artifact.version.clone(),
+                    sha256: artifact.sha256.clone(),
+                    downloaded: false,
+                    bytes: 0,
+                    published: 0,
+                    failed: 1,
+                    unrecoverable: 0,
+                    incidents,
+                    incidents_unrecoverable: incidents,
+                    fully_published: false,
+                }))
+            }
+        }
+    }
+
+    /// Publish the blob to every target that does not hold it yet.
+    async fn publish_all(
+        &self,
+        artifact: &Artifact,
+        blob: &std::path::Path,
+    ) -> Result<PublishLog, RunError> {
+        let mut log = PublishLog::default();
+
+        for target in self.ctx.targets.all() {
+            let name = target.name().to_string();
+            if self.snapshot.is_published(&artifact.key(), &name) {
+                log.holders.push(name);
+                continue;
+            }
+
+            match self.publish_one(artifact, target.as_ref(), blob).await? {
+                PublishResult::Published => {
+                    log.published += 1;
+                    log.holders.push(name);
+                }
+                PublishResult::Failed => log.failed += 1,
+                PublishResult::Conflict { new } => {
+                    if new {
+                        log.incidents += 1;
+                    }
+                }
+            }
+        }
+        Ok(log)
     }
 
     /// Probe the only configured target once, after the first artifact is ready
@@ -538,12 +667,8 @@ impl Job<'_> {
         Ok(())
     }
 
-    async fn publish_one(
-        &self,
-        artifact: &Artifact,
-        target: &dyn Target,
-        blob: &std::path::Path,
-    ) -> Result<PublishResult, RunError> {
+    /// Ask the target what it already holds, reporting what it finds wrong.
+    async fn probe(&self, artifact: &Artifact, target: &dyn Target) -> Result<Held, RunError> {
         match target.exists(artifact).await {
             Ok(Some(existing)) if digest_hex(&existing) == artifact.sha256 => {
                 // The target already holds these exact bytes; the ledger only
@@ -564,7 +689,7 @@ impl Job<'_> {
                     Some(&existing),
                 ))
                 .await?;
-                return Ok(PublishResult::Published);
+                Ok(Held::SameBytes)
             }
             Ok(Some(existing)) => {
                 // A different digest under this reference is an incident, never
@@ -587,9 +712,9 @@ impl Job<'_> {
                     &format!("reference already holds {existing}"),
                 ))
                 .await?;
-                return Ok(PublishResult::Conflict { new });
+                Ok(Held::Conflict { new })
             }
-            Ok(None) => {}
+            Ok(None) => Ok(Held::Absent),
             Err(error) => {
                 if self.ctx.targets.is_single() && error.is_unusable() {
                     return Err(RunError::TargetUnusable {
@@ -611,8 +736,22 @@ impl Job<'_> {
                     &error.to_string(),
                 ))
                 .await?;
-                return Ok(PublishResult::Failed);
+                Ok(Held::Failed)
             }
+        }
+    }
+
+    async fn publish_one(
+        &self,
+        artifact: &Artifact,
+        target: &dyn Target,
+        blob: &std::path::Path,
+    ) -> Result<PublishResult, RunError> {
+        match self.probe(artifact, target).await? {
+            Held::SameBytes => return Ok(PublishResult::Published),
+            Held::Conflict { new } => return Ok(PublishResult::Conflict { new }),
+            Held::Failed => return Ok(PublishResult::Failed),
+            Held::Absent => {}
         }
 
         let permit = self.acquire_upload(target.name()).await?;
@@ -760,17 +899,10 @@ impl Job<'_> {
 pub async fn run(ctx: &Ctx, mut opts: RunOpts) -> Result<Summary, RunError> {
     // The CLI only fills the flag; the configuration switch is ORed in here so
     // `backfill` inherits it as well.
-    opts.prune |= ctx.config.retention.prune;
-    if opts.max_artifacts == Some(0) {
-        return Err(RunError::Usage {
-            reason: "--limit must be greater than zero".to_string(),
-        });
+    if ctx.config.retention.prune && opts.retention == Retention::Keep {
+        opts.retention = Retention::Selected;
     }
-    if opts.max_bytes == Some(0) {
-        return Err(RunError::Usage {
-            reason: "--limit-bytes must be greater than zero".to_string(),
-        });
-    }
+    check_limits(&opts)?;
 
     let target_names: Vec<String> = ctx
         .targets
@@ -784,35 +916,174 @@ pub async fn run(ctx: &Ctx, mut opts: RunOpts) -> Result<Summary, RunError> {
 
     let seq = Seq::new(1);
     if !opts.dry_run {
-        // A reused run id would make every `(run_id, seq)` insert a duplicate
-        // and silently drop the whole run from the ledger. Refuse loudly.
-        if ctx.ledger.lock().await.run(&ctx.run_id)?.is_some() {
-            return Err(RunError::Usage {
-                reason: format!("run id `{}` was already used", ctx.run_id),
-            });
-        }
-        append(ctx, started_event(ctx, &opts, seq.next())).await?;
-        recover_interrupted(ctx, &seq, &target_names).await?;
-        tracing::info!(
-            run_id = %ctx.run_id,
-            order = opts.order.as_str(),
-            targets = target_names.len(),
-            "run started"
-        );
+        start_run(ctx, &opts, &seq, &target_names).await?;
     }
 
     let (candidates, collisions, crawl_skipped) = crawl_scope(ctx).await?;
-    let discovered = candidates.len();
     let prune_inputs = opts
-        .prune
-        .then(|| PruneInputs::collect(ctx, &candidates, &crawl_skipped, opts.sweep_orphans));
+        .retention
+        .wanted()
+        .then(|| PruneInputs::collect(ctx, &candidates, &crawl_skipped, opts.retention));
 
     let snapshot = {
         let ledger = ctx.ledger.lock().await;
         Snapshot::build(&ledger, &target_names)?
     };
+    let classified = classify_queue(&snapshot, candidates, &target_names, &opts);
 
-    let mut queue = Vec::new();
+    if opts.dry_run {
+        return dry_summary(ctx, &opts, prune_inputs.as_ref(), &classified).await;
+    }
+
+    // A collision is an upstream anomaly, not a reason to stop the run: open
+    // one deduplicated incident per collision and let both artifacts pass
+    // through the queue, the latecomer under its digest-qualified tag.
+    let mut collision_incidents = 0;
+    for collision in &collisions {
+        if open_collision_incident(ctx, &seq, collision).await? {
+            collision_incidents += 1;
+        }
+    }
+
+    let queue = execution_order(classified.items, &opts);
+    tracing::debug!(
+        discovered = classified.discovered,
+        satisfied = classified.satisfied,
+        skipped = classified.skipped,
+        queued = queue.len(),
+        "queue built"
+    );
+    let queued_shas: HashSet<String> = queue
+        .iter()
+        .map(|item| item.artifact.sha256.clone())
+        .collect();
+
+    let reports = execute(ctx, &snapshot, &target_names, &queue, &opts, &seq).await?;
+
+    let mut summary = Summary {
+        discovered: classified.discovered,
+        satisfied: classified.satisfied,
+        skipped: classified.skipped,
+        queued: queue.len(),
+        ..Summary::default()
+    };
+    fold_reports(&mut summary, &reports);
+    summary.incidents_opened += collision_incidents;
+    // A capped run stops with work left, so its last artifact is a valid resume
+    // point. An uncapped run has nothing to resume.
+    summary.capped = reports.len() < queue.len();
+    if summary.capped {
+        summary.last_version = reports.last().map(|report| report.version.clone());
+        summary.last_artifact_key = reports.last().map(|report| report.key.clone());
+    }
+    // Incidents opened by earlier runs still need a human; the summary names
+    // them without changing the exit-code rule.
+    summary.open_incidents = open_incident_count(ctx).await?;
+    let mut summary = summary.finish();
+
+    if opts.gc_after {
+        collect_garbage(
+            ctx,
+            &seq,
+            &snapshot,
+            classified.satisfied_gc,
+            &reports,
+            &queued_shas,
+        )
+        .await?;
+    }
+
+    // The real pass runs on what is left after the local store was collected;
+    // its counts never move the exit code set above. It has to run before the
+    // `run_finished` event so the ledger carries the counts too.
+    let pruned = prune_pass(ctx, Some(&seq), &opts, prune_inputs.as_ref()).await;
+    summary.pruned = pruned.pruned;
+    summary.prune_failed = pruned.failed;
+    summary.prune_deferred = pruned.deferred;
+    summary.prune_skipped = pruned.targets_skipped.len();
+
+    append(
+        ctx,
+        finished_event(
+            ctx,
+            seq.next(),
+            &summary,
+            opts.cursor_fingerprint.as_deref(),
+        ),
+    )
+    .await?;
+
+    tracing::info!(summary = %summary.to_text(), "run finished");
+    Ok(summary)
+}
+
+/// Reject option values that cannot describe a run.
+///
+/// # Errors
+///
+/// Returns [`RunError::Usage`] for a zero artifact or byte cap.
+fn check_limits(opts: &RunOpts) -> Result<(), RunError> {
+    if opts.max_artifacts == Some(0) {
+        return Err(RunError::Usage {
+            reason: "--limit must be greater than zero".to_string(),
+        });
+    }
+    if opts.max_bytes == Some(0) {
+        return Err(RunError::Usage {
+            reason: "--limit-bytes must be greater than zero".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Record the run's start and mark publications a dead process left `uploading`.
+async fn start_run(
+    ctx: &Ctx,
+    opts: &RunOpts,
+    seq: &Seq,
+    targets: &[String],
+) -> Result<(), RunError> {
+    // A reused run id would make every `(run_id, seq)` insert a duplicate
+    // and silently drop the whole run from the ledger. Refuse loudly.
+    if ctx.ledger.lock().await.run(&ctx.run_id)?.is_some() {
+        return Err(RunError::Usage {
+            reason: format!("run id `{}` was already used", ctx.run_id),
+        });
+    }
+    append(ctx, started_event(ctx, opts, seq.next())).await?;
+    recover_interrupted(ctx, seq, targets).await?;
+    tracing::info!(
+        run_id = %ctx.run_id,
+        order = opts.order.as_str(),
+        targets = targets.len(),
+        "run started"
+    );
+    Ok(())
+}
+
+/// What the crawl classified into before the run started.
+struct Classified {
+    /// Number of crawled artifacts, satisfied and skipped ones included.
+    discovered: usize,
+    /// Artifacts to process, in crawl order.
+    items: Vec<Queued>,
+    /// Artifacts already published on every enabled target.
+    satisfied: usize,
+    /// Artifacts the run deliberately skips.
+    skipped: usize,
+    /// Satisfied artifacts whose blob a `gc_after` run may delete.
+    satisfied_gc: Vec<(String, String)>,
+}
+
+/// Classify every crawled artifact against the ledger snapshot.
+fn classify_queue(
+    snapshot: &Snapshot,
+    candidates: BTreeMap<String, (usize, Artifact)>,
+    target_names: &[String],
+    opts: &RunOpts,
+) -> Classified {
+    let discovered = candidates.len();
+    let mut items = Vec::new();
     let mut satisfied = 0;
     // Collisions are not skips: the conflicting artifact stays in the queue
     // under its digest-qualified tag. Only genuinely unrepresentable documents
@@ -821,7 +1092,7 @@ pub async fn run(ctx: &Ctx, mut opts: RunOpts) -> Result<Summary, RunError> {
     let mut satisfied_gc = Vec::new();
 
     for (policy_index, artifact) in candidates.into_values() {
-        let classification = classify(&snapshot, &artifact, &target_names);
+        let classification = classify(snapshot, &artifact, target_names);
         match classification {
             Classification::Satisfied => {
                 satisfied += 1;
@@ -833,7 +1104,7 @@ pub async fn run(ctx: &Ctx, mut opts: RunOpts) -> Result<Summary, RunError> {
                         .copied()
                         .unwrap_or(false)
                 {
-                    satisfied_gc.push((artifact.key(), artifact.sha256.clone()));
+                    satisfied_gc.push((artifact.key(), artifact.sha256));
                 }
             }
             Classification::Skip => skipped += 1,
@@ -847,7 +1118,7 @@ pub async fn run(ctx: &Ctx, mut opts: RunOpts) -> Result<Summary, RunError> {
                             .find(|row| row.artifact.sha256 == artifact.sha256)
                     })
                     .and_then(|row| row.size);
-                queue.push(Queued {
+                items.push(Queued {
                     artifact,
                     policy_index,
                     size,
@@ -857,39 +1128,46 @@ pub async fn run(ctx: &Ctx, mut opts: RunOpts) -> Result<Summary, RunError> {
         }
     }
 
-    if opts.dry_run {
-        // The report-only pass runs before the return so the summary carries
-        // what a real run would delete; nothing is written, so it has no event
-        // sequence.
-        let pruned = prune_pass(ctx, None, &opts, prune_inputs.as_ref()).await;
-        let mut summary = Summary {
-            discovered,
-            satisfied,
-            skipped,
-            queued: queue.len(),
-            open_incidents: open_incident_count(ctx).await?,
-            ..Summary::default()
-        };
-        // A dry run counts the probed reference like the rest of the plan it
-        // lists, so the report's own count is the whole answer.
-        summary.pruned = pruned.pruned;
-        summary.prune_failed = pruned.failed;
-        summary.prune_deferred = pruned.deferred;
-        summary.prune_skipped = pruned.targets_skipped.len();
-        summary.prune_lines = pruned.lines;
-        return Ok(summary.finish());
+    Classified {
+        discovered,
+        items,
+        satisfied,
+        skipped,
+        satisfied_gc,
     }
+}
 
-    // A collision is an upstream anomaly, not a reason to stop the run: open
-    // one deduplicated incident per collision and let both artifacts pass
-    // through the queue, the latecomer under its digest-qualified tag.
-    let mut collision_incidents = 0;
-    for collision in &collisions {
-        if open_collision_incident(ctx, &seq, collision).await? {
-            collision_incidents += 1;
-        }
-    }
+/// The summary a dry run returns: the counts plus the plan of the prune pass.
+async fn dry_summary(
+    ctx: &Ctx,
+    opts: &RunOpts,
+    prune_inputs: Option<&PruneInputs<'_>>,
+    classified: &Classified,
+) -> Result<Summary, RunError> {
+    // The report-only pass runs before the return so the summary carries
+    // what a real run would delete; nothing is written, so it has no event
+    // sequence.
+    let pruned = prune_pass(ctx, None, opts, prune_inputs).await;
+    let mut summary = Summary {
+        discovered: classified.discovered,
+        satisfied: classified.satisfied,
+        skipped: classified.skipped,
+        queued: classified.items.len(),
+        open_incidents: open_incident_count(ctx).await?,
+        ..Summary::default()
+    };
+    // A dry run counts the probed reference like the rest of the plan it
+    // lists, so the report's own count is the whole answer.
+    summary.pruned = pruned.pruned;
+    summary.prune_failed = pruned.failed;
+    summary.prune_deferred = pruned.deferred;
+    summary.prune_skipped = pruned.targets_skipped.len();
+    summary.prune_lines = pruned.lines;
+    Ok(summary.finish())
+}
 
+/// Order the queue and start it after the stored backfill cursor, if any.
+fn execution_order(mut queue: Vec<Queued>, opts: &RunOpts) -> Vec<Queued> {
     queue.sort_by(|left, right| compare(left, right, opts.order));
     let mut queue = interleave_projects(queue);
     if let Some(after) = opts.start_after.as_deref() {
@@ -904,18 +1182,22 @@ pub async fn run(ctx: &Ctx, mut opts: RunOpts) -> Result<Summary, RunError> {
             );
         }
     }
-    tracing::debug!(
-        discovered,
-        satisfied,
-        skipped,
-        queued = queue.len(),
-        "queue built"
-    );
-    let queued_shas: HashSet<String> = queue
-        .iter()
-        .map(|item| item.artifact.sha256.clone())
-        .collect();
+    queue
+}
 
+/// Process the queue: in parallel, or sequentially when a cap is set.
+///
+/// A capped run is sequential: with parallel workers each could start an
+/// artifact before the previous bytes are counted, and the cap would
+/// overshoot by one artifact per worker instead of one in total.
+async fn execute(
+    ctx: &Ctx,
+    snapshot: &Snapshot,
+    target_names: &[String],
+    queue: &[Queued],
+    opts: &RunOpts,
+    seq: &Seq,
+) -> Result<Vec<ArtifactReport>, RunError> {
     let download_limit = usize::try_from(ctx.config.concurrency)
         .unwrap_or(usize::MAX)
         .max(1);
@@ -931,18 +1213,15 @@ pub async fn run(ctx: &Ctx, mut opts: RunOpts) -> Result<Summary, RunError> {
 
     let job = Job {
         ctx,
-        snapshot: &snapshot,
-        targets: &target_names,
+        snapshot,
+        targets: target_names,
         downloads: &downloads,
         uploads: &uploads,
-        seq: &seq,
+        seq,
         probed: &probed,
     };
 
-    // A capped run is sequential: with parallel workers each could start an
-    // artifact before the previous bytes are counted, and the cap would
-    // overshoot by one artifact per worker instead of one in total.
-    let reports: Vec<ArtifactReport> = if opts.max_artifacts.is_some() || opts.max_bytes.is_some() {
+    if opts.max_artifacts.is_some() || opts.max_bytes.is_some() {
         let mut reports = Vec::new();
         let mut bytes = 0_u64;
         for (started, item) in queue.iter().enumerate() {
@@ -956,23 +1235,19 @@ pub async fn run(ctx: &Ctx, mut opts: RunOpts) -> Result<Summary, RunError> {
             bytes = bytes.saturating_add(report.bytes);
             reports.push(report);
         }
-        reports
-    } else {
-        stream::iter(&queue)
-            .map(|item| job.process(item))
-            .buffer_unordered(download_limit)
-            .try_collect::<Vec<_>>()
-            .await?
-    };
+        return Ok(reports);
+    }
 
-    let mut summary = Summary {
-        discovered,
-        satisfied,
-        skipped,
-        queued: queue.len(),
-        ..Summary::default()
-    };
-    for report in &reports {
+    stream::iter(queue)
+        .map(|item| job.process(item))
+        .buffer_unordered(download_limit)
+        .try_collect::<Vec<_>>()
+        .await
+}
+
+/// Fold every artifact report into the summary totals.
+fn fold_reports(summary: &mut Summary, reports: &[ArtifactReport]) {
+    for report in reports {
         summary.downloaded += usize::from(report.downloaded);
         summary.published += report.published;
         summary.failed += report.failed;
@@ -981,72 +1256,35 @@ pub async fn run(ctx: &Ctx, mut opts: RunOpts) -> Result<Summary, RunError> {
         summary.incidents_unrecoverable += report.incidents_unrecoverable;
         summary.bytes_downloaded = summary.bytes_downloaded.saturating_add(report.bytes);
     }
-    summary.incidents_opened += collision_incidents;
-    // A capped run stops with work left, so its last artifact is a valid resume
-    // point. An uncapped run has nothing to resume.
-    summary.capped = reports.len() < queue.len();
-    if summary.capped {
-        summary.last_version = reports.last().map(|report| report.version.clone());
-        summary.last_artifact_key = reports.last().map(|report| report.key.clone());
-    }
-    // Incidents opened by earlier runs still need a human; the summary names
-    // them without changing the exit-code rule.
-    summary.open_incidents = open_incident_count(ctx).await?;
-    let mut summary = summary.finish();
+}
 
-    if opts.gc_after {
-        collect_garbage(ctx, &seq, &snapshot, satisfied_gc, &reports, &queued_shas).await?;
-    }
-
-    // The real pass runs on what is left after the local store was collected;
-    // its counts never move the exit code set above. It has to run before the
-    // `run_finished` event so the ledger carries the counts too.
-    let pruned = prune_pass(ctx, Some(&seq), &opts, prune_inputs.as_ref()).await;
-    summary.pruned = pruned.pruned;
-    summary.prune_failed = pruned.failed;
-    summary.prune_deferred = pruned.deferred;
-    summary.prune_skipped = pruned.targets_skipped.len();
-
-    if !opts.dry_run {
-        let outcome = if summary.incidents_opened > 0 {
-            "incidents"
-        } else if summary.failed > 0 {
-            "partial"
+/// The `run_finished` event, with the resume cursor when one is configured.
+fn finished_event(ctx: &Ctx, seq: u64, summary: &Summary, fingerprint: Option<&str>) -> Event {
+    let outcome = if summary.incidents_opened > 0 {
+        "incidents"
+    } else if summary.failed > 0 {
+        "partial"
+    } else {
+        "success"
+    };
+    let mut detail = json!({"outcome": outcome, "summary": summary});
+    if let Some(fingerprint) = fingerprint {
+        detail["cursor"] = if summary.capped {
+            json!({
+                "fingerprint": fingerprint,
+                "last_version": summary.last_version.as_deref(),
+                "last_artifact_key": summary.last_artifact_key.as_deref(),
+            })
         } else {
-            "success"
+            // A finished queue clears the old resume point.
+            json!({
+                "fingerprint": fingerprint,
+                "last_version": null,
+                "last_artifact_key": null,
+            })
         };
-        let mut detail = json!({"outcome": outcome, "summary": &summary});
-        if let Some(fingerprint) = opts.cursor_fingerprint.as_deref() {
-            detail["cursor"] = if summary.capped {
-                json!({
-                    "fingerprint": fingerprint,
-                    "last_version": summary.last_version.as_deref(),
-                    "last_artifact_key": summary.last_artifact_key.as_deref(),
-                })
-            } else {
-                // A finished queue clears the old resume point.
-                json!({
-                    "fingerprint": fingerprint,
-                    "last_version": null,
-                    "last_artifact_key": null,
-                })
-            };
-        }
-        append(
-            ctx,
-            Event::new(
-                ctx.run_id.clone(),
-                seq.next(),
-                Utc::now(),
-                EventKind::RunFinished,
-            )
-            .with_detail(detail),
-        )
-        .await?;
     }
-
-    tracing::info!(summary = %summary.to_text(), "run finished");
-    Ok(summary)
+    Event::new(ctx.run_id.clone(), seq, Utc::now(), EventKind::RunFinished).with_detail(detail)
 }
 
 /// Crawl every selected policy into a keyed candidate map, preserving the
@@ -1131,7 +1369,7 @@ impl<'a> PruneInputs<'a> {
         ctx: &'a Ctx,
         candidates: &BTreeMap<String, (usize, Artifact)>,
         skipped: &BTreeMap<String, usize>,
-        sweep_orphans: bool,
+        retention: Retention,
     ) -> Self {
         let projects: Vec<&str> = ctx
             .scope
@@ -1167,7 +1405,7 @@ impl<'a> PruneInputs<'a> {
             crawled,
             hold_back,
             configured,
-            sweep_orphans,
+            sweep_orphans: retention.sweeps_orphans(),
         }
     }
 }
@@ -1207,7 +1445,7 @@ async fn prune_pass(
 /// How many incidents are still open, including the ones earlier runs opened.
 async fn open_incident_count(ctx: &Ctx) -> Result<usize, RunError> {
     let ledger = ctx.ledger.lock().await;
-    let incidents = ledger.incidents(IncidentFilter::open())?;
+    let incidents = ledger.incidents(&IncidentFilter::open())?;
     let count = incidents.len();
     Ok(count)
 }
@@ -1483,7 +1721,7 @@ async fn collect_garbage(
     // A hash change publishes the replacement under the superseded name; the
     // incident keeps it addressable for `ack --republish`, which needs the
     // blob in the local store.
-    for incident in ctx.ledger.lock().await.incidents(IncidentFilter::open())? {
+    for incident in ctx.ledger.lock().await.incidents(&IncidentFilter::open())? {
         if let Some(sha256) = incident.new_sha256 {
             blocked.insert(sha256);
         }

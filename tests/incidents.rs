@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use chrono::{SecondsFormat, TimeZone, Utc};
 use cinc_mirror::artifact::{Artifact, ArtifactContext, ArtifactInput};
 use cinc_mirror::config::{Config, IncidentConfig, TargetAuth};
-use cinc_mirror::incident::{self, IncidentError, IncidentKind, IncidentState};
+use cinc_mirror::incident::{self, IncidentError, IncidentKind, IncidentState, Republish};
 use cinc_mirror::ledger::{self, Event, EventKind, Incident, Ledger, PublicationStatus};
 use cinc_mirror::oci::{OciAuth, OciConfig, Registry};
 use cinc_mirror::store::Store;
@@ -199,10 +199,23 @@ fn published_event(
     }
 }
 
+/// Whether `publish_and_record` writes the `artifact_seen` row as well.
+///
+/// Hash-change detection needs the row; a first publication does not, and the
+/// sequence numbers differ accordingly, so the decision is named here instead
+/// of passed as a bare `bool`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeenRow {
+    /// Append an `artifact_seen` row before the publication row.
+    Written,
+    /// Append only the publication row.
+    Skipped,
+}
+
 /// Publish `artifact` to `target` and record the publication in the ledger.
 ///
-/// `seen` adds the `artifact_seen` row a hash-change detection needs; the
-/// caller passes a gap-free sequence for one run.
+/// `SeenRow::Written` adds the `artifact_seen` row a hash-change detection
+/// needs; the caller passes a gap-free sequence for one run.
 async fn publish_and_record(
     ledger: &mut Ledger,
     target: &dyn Target,
@@ -210,10 +223,10 @@ async fn publish_and_record(
     package: &Path,
     run_id: &str,
     seq: u64,
-    seen: bool,
+    seen: SeenRow,
 ) -> PutOutcome {
     let outcome = target.put(artifact, package).await.expect("target put");
-    if seen {
+    if seen == SeenRow::Written {
         ledger
             .append(&seen_event(run_id, seq, artifact))
             .expect("artifact_seen");
@@ -221,7 +234,11 @@ async fn publish_and_record(
     ledger
         .append(&published_event(
             run_id,
-            if seen { seq + 1 } else { seq },
+            if seen == SeenRow::Written {
+                seq + 1
+            } else {
+                seq
+            },
             artifact,
             target.name(),
             &outcome,
@@ -390,7 +407,7 @@ async fn hash_change_opens_incident_and_keeps_old_tag() {
         &old_path,
         "run-1",
         1,
-        true,
+        SeenRow::Written,
     )
     .await;
     publish_and_record(
@@ -400,7 +417,7 @@ async fn hash_change_opens_incident_and_keeps_old_tag() {
         &old_path,
         "run-1",
         3,
-        false,
+        SeenRow::Skipped,
     )
     .await;
 
@@ -490,12 +507,12 @@ async fn new_bytes_are_published_only_under_the_superseded_tag() {
         &old_path,
         "run-1",
         1,
-        true,
+        SeenRow::Written,
     )
     .await;
     open_hash_change(&mut ledger, &config, &old, &new).await;
 
-    let superseded = new.clone().with_superseded(true);
+    let superseded = new.clone().mark_superseded();
     let outcome = targets.all()[0]
         .put(&superseded, &new_path)
         .await
@@ -550,12 +567,12 @@ async fn new_bytes_are_published_only_under_the_superseded_rsync_name() {
         &old_path,
         "run-1",
         1,
-        true,
+        SeenRow::Written,
     )
     .await;
     open_hash_change(&mut ledger, &config, &old, &new).await;
 
-    let superseded = new.clone().with_superseded(true);
+    let superseded = new.clone().mark_superseded();
     let outcome = targets.all()[0]
         .put(&superseded, &new_path)
         .await
@@ -637,7 +654,7 @@ async fn ack_without_republish_leaves_the_canonical_tag() {
         &old_path,
         "run-1",
         1,
-        true,
+        SeenRow::Written,
     )
     .await;
     publish_and_record(
@@ -647,7 +664,7 @@ async fn ack_without_republish_leaves_the_canonical_tag() {
         &old_path,
         "run-1",
         3,
-        false,
+        SeenRow::Skipped,
     )
     .await;
     let incident = open_hash_change(&mut ledger, &config, &old, &new).await;
@@ -658,7 +675,7 @@ async fn ack_without_republish_leaves_the_canonical_tag() {
         &config,
         &incident.id,
         Some("checked upstream"),
-        false,
+        Republish::Skip,
     )
     .await
     .expect("ack without republish");
@@ -695,6 +712,10 @@ async fn ack_without_republish_leaves_the_canonical_tag() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ack-and-republish scenario: the before/after ledger and registry state are asserted together"
+)]
 async fn ack_with_republish_moves_tag_and_marks_old_publications_superseded() {
     let _env = env_lock().await;
     clear_github_env();
@@ -723,7 +744,7 @@ async fn ack_with_republish_moves_tag_and_marks_old_publications_superseded() {
         &old_path,
         "run-1",
         1,
-        true,
+        SeenRow::Written,
     )
     .await;
     publish_and_record(
@@ -733,7 +754,7 @@ async fn ack_with_republish_moves_tag_and_marks_old_publications_superseded() {
         &old_path,
         "run-1",
         3,
-        false,
+        SeenRow::Skipped,
     )
     .await;
     let incident = open_hash_change(&mut ledger, &config, &old, &new).await;
@@ -744,7 +765,7 @@ async fn ack_with_republish_moves_tag_and_marks_old_publications_superseded() {
         &config,
         &incident.id,
         Some("new bytes verified"),
-        true,
+        Republish::Replace,
     )
     .await
     .expect("ack with republish");
@@ -861,7 +882,7 @@ async fn preservation_failure_leaves_canonical_rsync_files_untouched() {
         &old_path,
         "run-1",
         1,
-        true,
+        SeenRow::Written,
     )
     .await;
     publish_and_record(
@@ -871,14 +892,21 @@ async fn preservation_failure_leaves_canonical_rsync_files_untouched() {
         &old_path,
         "run-1",
         3,
-        false,
+        SeenRow::Skipped,
     )
     .await;
     let incident = open_hash_change(&mut ledger, &config, &old, &new).await;
 
-    let error = incident::ack(&mut ledger, &targets, &config, &incident.id, None, true)
-        .await
-        .expect_err("a preservation failure must abort the republish");
+    let error = incident::ack(
+        &mut ledger,
+        &targets,
+        &config,
+        &incident.id,
+        None,
+        Republish::Replace,
+    )
+    .await
+    .expect_err("a preservation failure must abort the republish");
     assert!(matches!(error, IncidentError::RepublishFailed { .. }));
 
     for root in [first_root.path(), failing_root.path()] {
@@ -953,7 +981,7 @@ async fn republish_failure_leaves_every_canonical_tag_and_publication_untouched(
         &old_path,
         "run-1",
         1,
-        true,
+        SeenRow::Written,
     )
     .await;
     publish_and_record(
@@ -963,14 +991,21 @@ async fn republish_failure_leaves_every_canonical_tag_and_publication_untouched(
         &old_path,
         "run-1",
         3,
-        false,
+        SeenRow::Skipped,
     )
     .await;
     let incident = open_hash_change(&mut ledger, &config, &old, &new).await;
 
-    let error = incident::ack(&mut ledger, &targets, &config, &incident.id, None, true)
-        .await
-        .expect_err("the failing target must abort the republish");
+    let error = incident::ack(
+        &mut ledger,
+        &targets,
+        &config,
+        &incident.id,
+        None,
+        Republish::Replace,
+    )
+    .await
+    .expect_err("the failing target must abort the republish");
     assert!(matches!(error, IncidentError::RepublishFailed { .. }));
 
     let manifest = mock.manifest(REPO, &old.tag()).expect("canonical manifest");
@@ -1028,7 +1063,7 @@ async fn duplicate_detection_is_suppressed_and_the_issue_is_created_once() {
         &old_path,
         "run-1",
         1,
-        true,
+        SeenRow::Written,
     )
     .await;
 
@@ -1167,7 +1202,7 @@ async fn github_issue_failure_does_not_fail_the_run() {
         &old_path,
         "run-1",
         1,
-        true,
+        SeenRow::Written,
     )
     .await;
 
@@ -1299,10 +1334,7 @@ fn alert_file_is_json_and_redacted() {
     let text = std::fs::read_to_string(&path).expect("alert file");
     let value: Value = serde_json::from_str(&text).expect("alert is JSON");
     assert_eq!(value["kind"], "hash_changed");
-    assert_eq!(
-        value["artifact_key"],
-        incident.artifact_key.clone().unwrap()
-    );
+    assert_eq!(value["artifact_key"], incident.artifact_key.unwrap());
     assert_eq!(value["old_sha256"], old_sha);
     assert_eq!(value["new_sha256"], new_sha);
     assert_eq!(
@@ -1371,7 +1403,7 @@ async fn incidents_list_shows_open_first_then_acked_newest_first() {
         &config,
         &second.id,
         Some("expected"),
-        false,
+        Republish::Skip,
     )
     .await
     .expect("ack");

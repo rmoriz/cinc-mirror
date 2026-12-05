@@ -72,13 +72,22 @@ impl RateLimiter {
 }
 
 /// How long `bytes` take at `rate`, rounded up to whole nanoseconds.
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "the quotient is a wall-clock duration in seconds: a byte count above 2^53 already \
+              exceeds the nanoseconds a `Duration` can represent, and any precision lost there is \
+              far below the resolution the limiter can honour"
+)]
 fn transfer_time(bytes: u64, rate: u64) -> Duration {
     let seconds = bytes as f64 / rate as f64;
     Duration::from_secs_f64(seconds)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|error| error.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]

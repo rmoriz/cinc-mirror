@@ -13,6 +13,7 @@
 //! fetching bytes is the business of the targets.
 
 use std::fmt;
+use std::fmt::Write as _;
 
 use thiserror::Error;
 
@@ -167,9 +168,13 @@ impl Artifact {
     }
 
     /// Publish this artifact under its superseded name.
+    ///
+    /// The flag is only ever set, never cleared: an artifact is either an
+    /// ordinary publication or the archived copy a republish preserved, so the
+    /// builder takes no argument.
     #[must_use]
-    pub fn with_superseded(mut self, superseded: bool) -> Self {
-        self.superseded = superseded;
+    pub fn mark_superseded(mut self) -> Self {
+        self.superseded = true;
         self
     }
 
@@ -218,7 +223,7 @@ impl Artifact {
             self.version, self.platform, self.platform_version, self.arch
         ));
         if let Some(iteration) = self.iteration {
-            tag.push_str(&format!("-r{iteration}"));
+            write!(tag, "-r{iteration}").expect("writing to a String cannot fail");
         }
         cap_tag(tag, self.short_sha())
     }

@@ -115,11 +115,7 @@ impl Fixture {
     }
 
     fn store(&self, name: &str) -> LedgerStore {
-        LedgerStore::new(
-            self.state(name).join("ledger-repo"),
-            self.url(),
-            BRANCH.to_string(),
-        )
+        LedgerStore::new(&self.state(name).join("ledger-repo"), &self.url(), BRANCH)
     }
 
     fn workdir(&self, name: &str) -> PathBuf {

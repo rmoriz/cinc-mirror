@@ -391,7 +391,7 @@ mod tests {
         let rows = vec![row("18.0.1"), row("18.0.2")];
         assert_eq!(sample(rows.clone(), Some(10)).len(), 2);
         assert_eq!(sample(rows.clone(), None).len(), 2);
-        assert!(sample(rows, Some(0)).is_empty());
+        assert_eq!(sample(rows, Some(0)), []);
     }
 
     #[test]

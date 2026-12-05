@@ -24,89 +24,139 @@ pub const DEFAULT_CONFIG_FILE: &str = "mirror.toml";
 /// Errors raised while loading, validating or overriding configuration.
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    /// The configuration file could not be read.
     #[error("cannot read config file {}: {source}", path.display())]
     Read {
+        /// Path that was opened.
         path: PathBuf,
+        /// Underlying I/O failure.
         #[source]
         source: std::io::Error,
     },
 
+    /// The configuration file is not valid TOML for this schema.
     #[error("cannot parse config file {}: {source}", path.display())]
     Parse {
+        /// Path that was parsed.
         path: PathBuf,
+        /// Parser failure with the offending key and location.
         #[source]
         source: toml::de::Error,
     },
 
+    /// Two project policies share an id.
     #[error("duplicate policy id `{0}`")]
     DuplicatePolicyId(String),
 
+    /// Two targets share a name.
     #[error("duplicate target name `{0}`")]
     DuplicateTargetName(String),
 
+    /// A required string field is blank.
     #[error("{context}: field `{field}` must not be empty")]
     EmptyField {
+        /// Section or policy the field belongs to.
         context: String,
+        /// Field name as written in the file.
         field: &'static str,
     },
 
+    /// `platform_versions` names a platform the policy does not select.
     #[error(
         "policy `{policy_id}`: platform_versions references platform `{platform}` \
          which is not listed in platforms"
     )]
-    PlatformVersionForUnlistedPlatform { policy_id: String, platform: String },
+    PlatformVersionForUnlistedPlatform {
+        /// Policy that owns the entry.
+        policy_id: String,
+        /// Platform key missing from `platforms`.
+        platform: String,
+    },
 
+    /// A version bound is not dot-separated numeric segments.
     #[error(
         "invalid version bound `{value}`: expected dot-separated numeric segments \
          such as `19.4.46`"
     )]
-    InvalidVersionBound { value: String },
+    InvalidVersionBound {
+        /// Rejected value.
+        value: String,
+    },
 
+    /// A version glob contains something other than segments, `*` or `?`.
     #[error(
         "invalid version glob `{value}`: expected dot-separated numeric segments, \
          `*` or `?`"
     )]
-    InvalidVersionGlob { value: String },
+    InvalidVersionGlob {
+        /// Rejected value.
+        value: String,
+    },
 
+    /// A policy's lower bound sorts above its upper bound.
     #[error("{context}: min_version `{min}` is above max_version `{max}`")]
     MinAboveMax {
+        /// Policy the bounds belong to.
         context: String,
+        /// Lower bound.
         min: String,
+        /// Upper bound.
         max: String,
     },
 
+    /// `--set` used a key the configuration does not expose.
     #[error("unknown --set key `{0}`")]
     UnknownSetKey(String),
 
+    /// `--set` received a value that is not `<key>=<value>`.
     #[error("invalid --set override `{0}`: expected <key>=<value>")]
     InvalidOverride(String),
 
+    /// `--set` received a value that does not parse for its key.
     #[error("invalid value `{value}` for --set key `{key}`: expected {expected}")]
     InvalidSetValue {
+        /// Key as written on the command line.
         key: String,
+        /// Value as written on the command line.
         value: String,
+        /// Form the value should have, for the message.
         expected: &'static str,
     },
 
+    /// `--set transport` named a transport that does not exist.
     #[error("invalid transport `{0}`: expected ftp, ftps or https")]
     InvalidTransport(String),
 
+    /// A target contradicts its kind or lacks a required field.
     #[error("target `{name}` is invalid: {reason}")]
-    InvalidTarget { name: String, reason: String },
+    InvalidTarget {
+        /// Target name.
+        name: String,
+        /// What is wrong, phrased for the operator.
+        reason: String,
+    },
 
+    /// `metadata_transport` is not `https`.
     #[error("metadata_transport must be `https`")]
     MetadataTransportNotHttps,
 
+    /// A numeric setting is zero where at least one is required.
     #[error("`{field}` must be greater than zero")]
-    ZeroValue { field: &'static str },
+    ZeroValue {
+        /// Key of the setting, e.g. `concurrency`.
+        field: &'static str,
+    },
 }
 
 /// Payload transports, in ladder order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TransportKind {
+    /// Plain FTP.
     Ftp,
+    /// FTP over TLS.
     Ftps,
+    /// HTTPS, the only transport metadata is fetched over.
     Https,
 }
 
@@ -138,8 +188,10 @@ impl FromStr for TransportKind {
 /// Serialises as `"*"` or an array of values, matching the TOML spelling.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Selection {
+    /// Every value is allowed; spelled `"*"`.
     #[default]
     All,
+    /// Only the listed values are allowed.
     Only(Vec<String>),
 }
 
@@ -229,7 +281,9 @@ impl<'de> Deserialize<'de> for Selection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct LedgerConfig {
+    /// Branch the ledger commits are written to.
     pub branch: String,
+    /// Git remote the ledger branch is pushed to.
     pub remote: String,
 }
 
@@ -368,23 +422,34 @@ impl Default for RetentionConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectPolicy {
+    /// Stable identifier used by `--set` and in error messages.
     pub id: String,
+    /// Upstream project name as it appears in the Cinc channels.
     pub project: String,
+    /// Channel whose index is crawled, e.g. `stable`.
     pub channel: String,
+    /// Oldest version the policy keeps, inclusive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_version: Option<String>,
+    /// Newest version the policy keeps, inclusive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_version: Option<String>,
+    /// Version globs the policy keeps; empty means every version.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub versions: Vec<String>,
+    /// Keep every version the channel advertises and ignore the global floor.
     #[serde(default)]
     pub all_versions: bool,
+    /// Platforms the policy keeps.
     #[serde(default)]
     pub platforms: Selection,
+    /// Per-platform version allow-lists, keyed by platform name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub platform_versions: BTreeMap<String, Vec<String>>,
+    /// Architectures the policy keeps.
     #[serde(default)]
     pub arches: Selection,
+    /// Whether the policy contributes to a run.
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -409,12 +474,14 @@ impl ProjectPolicy {
         }
     }
 
+    /// Set the upstream project name.
     #[must_use]
     pub fn with_project(mut self, project: impl Into<String>) -> Self {
         self.project = project.into();
         self
     }
 
+    /// Set the channel to crawl.
     #[must_use]
     pub fn with_channel(mut self, channel: impl Into<String>) -> Self {
         self.channel = channel.into();
@@ -452,7 +519,9 @@ impl ProjectPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TargetKind {
+    /// An OCI registry, published through the registry API.
     Oci,
+    /// An rsync destination: `ssh://`, `rsync://` or a local path.
     Rsync,
 }
 
@@ -469,13 +538,20 @@ impl fmt::Display for TargetKind {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TargetAuth {
+    /// Docker credentials, from `$DOCKER_CONFIG` or `~/.docker/config.json`.
     Docker,
+    /// Username from the environment and password from the environment or
+    /// `password_file`.
     Basic,
+    /// Pre-issued token from the target's environment.
     Bearer,
+    /// No credentials.
     #[default]
     Anonymous,
+    /// SSH private key named by `identity_file`.
     #[serde(rename = "ssh-key")]
     SshKey,
+    /// Unauthenticated rsync daemon.
     Daemon,
 }
 
@@ -499,28 +575,44 @@ impl fmt::Display for TargetAuth {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TargetConfig {
+    /// Unique name used in logs, the ledger and target environment variables.
     pub name: String,
+    /// What the target publishes to.
     pub kind: TargetKind,
+    /// Whether a run publishes to this target.
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// OCI registry host, e.g. `ghcr.io`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<String>,
+    /// Repository namespace below the registry, e.g. `rmoriz/cinc-mirror`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
+    /// rsync destination: `ssh://`, `rsync://` or a local path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// How credentials are obtained at use time.
     #[serde(default)]
     pub auth: TargetAuth,
+    /// Per-target upload cap such as `40MiB/s`; absent means no cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bandwidth: Option<String>,
+    /// SSH private key for `ssh-key` authentication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_file: Option<PathBuf>,
+    /// File holding the password for `basic` or `daemon` authentication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password_file: Option<PathBuf>,
 }
 
 impl TargetConfig {
     /// Validate fields that depend on the target kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::EmptyField`] for a blank name and
+    /// [`ConfigError::InvalidTarget`] when the field a kind requires is
+    /// missing or the auth mode does not fit the address form.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.name.trim().is_empty() {
             return Err(ConfigError::EmptyField {
@@ -612,15 +704,25 @@ impl TargetConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
+    /// Directory holding the state database, leases and alerts.
     pub state_dir: PathBuf,
+    /// Downloads allowed to run at once.
     pub concurrency: u32,
+    /// Uploads allowed to run at once per target.
     pub upload_concurrency: u32,
+    /// Global upload cap such as `40MiB/s`; `0` means unlimited.
     pub max_bandwidth: String,
+    /// Payload transports to try, in order.
     pub transport: Vec<TransportKind>,
+    /// Transport used for index and metadata downloads; must be `https`.
     pub metadata_transport: TransportKind,
+    /// Default oldest version for policies that set no floor of their own.
     pub min_version: Option<String>,
+    /// Policies that define what is mirrored.
     pub projects: Vec<ProjectPolicy>,
+    /// Branch and remote of the ledger repository.
     pub ledger: LedgerConfig,
+    /// Destinations a run publishes to.
     pub targets: Vec<TargetConfig>,
     /// Repository that receives incident issues, as `owner/repo`.
     ///
@@ -666,16 +768,20 @@ impl Config {
     ///
     /// An explicitly requested file must exist. Loading does not validate;
     /// call [`Config::validate`] before acting on the result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Read`] when the file cannot be read and
+    /// [`ConfigError::Parse`] when it is not valid TOML for this schema.
     pub fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
-        match path {
-            Some(path) => Self::load_file(path),
-            None => {
-                let default = Path::new(DEFAULT_CONFIG_FILE);
-                if default.is_file() {
-                    Self::load_file(default)
-                } else {
-                    Ok(Self::default())
-                }
+        if let Some(path) = path {
+            Self::load_file(path)
+        } else {
+            let default = Path::new(DEFAULT_CONFIG_FILE);
+            if default.is_file() {
+                Self::load_file(default)
+            } else {
+                Ok(Self::default())
             }
         }
     }
@@ -693,7 +799,21 @@ impl Config {
     }
 
     /// Validate cross-field invariants. This performs no network access.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first violated invariant: an empty or zero global setting, a
+    /// policy or target that fails its own checks, a duplicate id or name, or a
+    /// retention value that cannot be used.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_globals()?;
+        self.validate_projects()?;
+        self.validate_targets()?;
+        self.validate_retention()
+    }
+
+    /// Validate the settings that apply to a whole run.
+    fn validate_globals(&self) -> Result<(), ConfigError> {
         if self.state_dir.as_os_str().is_empty() {
             return Err(ConfigError::EmptyField {
                 context: "config".to_string(),
@@ -723,6 +843,11 @@ impl Config {
             parse_version_bound(min)?;
         }
 
+        Ok(())
+    }
+
+    /// Validate every policy and its place among the other policies.
+    fn validate_projects(&self) -> Result<(), ConfigError> {
         let global_floor = self.min_version.as_deref();
         let mut policy_ids = HashSet::new();
         for policy in &self.projects {
@@ -786,6 +911,11 @@ impl Config {
             }
         }
 
+        Ok(())
+    }
+
+    /// Validate every target and its name.
+    fn validate_targets(&self) -> Result<(), ConfigError> {
         let mut target_names = HashSet::new();
         for target in &self.targets {
             target.validate()?;
@@ -794,6 +924,11 @@ impl Config {
             }
         }
 
+        Ok(())
+    }
+
+    /// Validate the retention settings and warn when pruning cannot act.
+    fn validate_retention(&self) -> Result<(), ConfigError> {
         if self.retention.max_deletions == 0 {
             return Err(ConfigError::ZeroValue {
                 field: "retention.max_deletions",
@@ -828,6 +963,13 @@ impl Config {
     /// the resulting configuration still needs [`Config::validate`]. The
     /// `retention.*` fields are not settable this way; only a configuration
     /// file or the `--prune` flag reaches them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidOverride`] for a malformed assignment,
+    /// [`ConfigError::UnknownSetKey`] for a key no field answers to, and
+    /// [`ConfigError::InvalidSetValue`] or a version error when the value does
+    /// not fit the field.
     pub fn apply_overrides(&mut self, overrides: &[String]) -> Result<(), ConfigError> {
         for raw in overrides {
             let (key, value) = raw
@@ -850,16 +992,15 @@ impl Config {
                     _ => return Err(ConfigError::UnknownSetKey(key.to_string())),
                 },
                 Some((policy_id, field)) => {
-                    let index = match self
+                    let index = if let Some(index) = self
                         .projects
                         .iter()
                         .position(|policy| policy.id == policy_id)
                     {
-                        Some(index) => index,
-                        None => {
-                            self.projects.push(ProjectPolicy::new(policy_id));
-                            self.projects.len() - 1
-                        }
+                        index
+                    } else {
+                        self.projects.push(ProjectPolicy::new(policy_id));
+                        self.projects.len() - 1
                     };
                     self.projects[index].set_field(field, value, key)?;
                 }

@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use crate::source::{ensure_https, join_path, Source, SourceError};
+use crate::source::{ensure_https, join_path, Source, SourceError, Trailing};
 
 /// Budget for one FTP control operation.
 const FTP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -40,12 +40,11 @@ impl Source {
     pub async fn sizes(&self, dir: &str) -> Result<HashMap<String, u64>, SourceError> {
         let ftp_path = join_ftp_path(&self.ftp_base_path, dir)?;
 
-        match self.ftp_sizes(dir, &ftp_path).await? {
-            Some(sizes) => Ok(sizes),
-            None => {
-                let names = self.package_basenames(dir).await?;
-                Ok(self.head_sizes(dir, &names).await)
-            }
+        if let Some(sizes) = self.ftp_sizes(dir, &ftp_path).await? {
+            Ok(sizes)
+        } else {
+            let names = self.package_basenames(dir).await?;
+            Ok(self.head_sizes(dir, &names).await)
         }
     }
 
@@ -116,7 +115,8 @@ impl Source {
         let mut sizes = HashMap::new();
         for name in names {
             let path = join_ftp_segments([dir, name]);
-            let Ok(url) = join_path(&self.https_base, &path, false).and_then(ensure_https) else {
+            let Ok(url) = join_path(&self.https_base, &path, Trailing::Bare).and_then(ensure_https)
+            else {
                 continue;
             };
             // Advisory: a refused or unlabelled HEAD means "unknown".

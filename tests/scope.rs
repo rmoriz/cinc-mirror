@@ -166,7 +166,7 @@ fn own_floor_survives_all_versions_and_beats_the_global_floor() {
 #[test]
 fn cli_min_version_narrows_only() {
     let config = config_with(vec![policy("cinc-stable", "cinc", "stable")], Some("18"));
-    let mut project = config.clone();
+    let mut project = config;
     project.projects[0].min_version = Some("19".to_string());
 
     let raised = project

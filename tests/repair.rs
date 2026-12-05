@@ -22,9 +22,9 @@ use cinc_mirror::store::Store;
 use cinc_mirror::targets::TargetSet;
 use cinc_mirror::verify::{self, FindingKind, VerifyOpts};
 use common::mirror::{
-    context, mock_registry, oci_target, package_artifact, publish, rsync_target, seed_artifact,
-    seed_published, sha256_hex, source_with, store_blob, FakeTransport, RecordingTarget, NAMESPACE,
-    PROJECT,
+    context, mock_registry, oci_target, package_artifact, publish, rsync_target, rung,
+    seed_artifact, seed_published, sha256_hex, source_with, store_blob, FakeTransport,
+    RecordingTarget, NAMESPACE, PROJECT,
 };
 use serde_json::json;
 
@@ -52,7 +52,11 @@ fn remove_remote(root: &Path, artifact: &Artifact) {
 /// Commit `bytes` and record it as the local blob of `artifact`.
 fn local_blob(ledger: &mut Ledger, state: &Path, artifact: &Artifact, bytes: &[u8]) {
     store_blob(state, bytes);
-    seed_artifact(ledger, artifact, Some(bytes.len() as u64));
+    seed_artifact(
+        ledger,
+        artifact,
+        Some(u64::try_from(bytes.len()).expect("size fits in u64")),
+    );
 }
 
 /// Record a deliberate local gc so the ledger agrees the blob is gone.
@@ -122,7 +126,7 @@ async fn repair_can_take_one_project_only() {
         state.path(),
         ledger,
         targets,
-        source_with(vec![transport.clone()]),
+        source_with(vec![rung(Arc::clone(&transport))]),
     );
 
     let report = repair::run(
@@ -170,7 +174,7 @@ async fn repair_repushes_from_store_without_download() {
         state.path(),
         ledger,
         targets,
-        source_with(vec![transport.clone()]),
+        source_with(vec![rung(Arc::clone(&transport))]),
     );
 
     let report = repair::run(&ctx, RepairOpts::default())
@@ -228,7 +232,7 @@ async fn repair_refetches_when_store_missing() {
         state.path(),
         ledger,
         targets,
-        source_with(vec![transport.clone()]),
+        source_with(vec![rung(Arc::clone(&transport))]),
     );
     record_local_gc(&ctx, &artifact).await;
     assert!(!ctx.store.has(&artifact.sha256));
@@ -282,7 +286,7 @@ async fn repair_marks_unrecoverable_and_incident_when_upstream_gone() {
         state.path(),
         ledger,
         targets,
-        source_with(vec![transport.clone()]),
+        source_with(vec![rung(Arc::clone(&transport))]),
     );
     record_local_gc(&ctx, &artifact).await;
 
@@ -324,7 +328,7 @@ async fn repair_marks_unrecoverable_and_incident_when_upstream_gone() {
         .ledger
         .lock()
         .await
-        .incidents(IncidentFilter {
+        .incidents(&IncidentFilter {
             state: Some(IncidentState::Open),
             kind: Some(IncidentKind::Unrecoverable),
             artifact_key: None,
@@ -341,7 +345,7 @@ async fn repair_marks_unrecoverable_and_incident_when_upstream_gone() {
         .ledger
         .lock()
         .await
-        .incidents(IncidentFilter {
+        .incidents(&IncidentFilter {
             state: Some(IncidentState::Open),
             kind: Some(IncidentKind::Unrecoverable),
             artifact_key: None,
@@ -375,7 +379,7 @@ async fn repair_skips_a_tag_conflict_and_points_at_the_incident() {
         state.path(),
         ledger,
         targets,
-        source_with(vec![transport.clone()]),
+        source_with(vec![rung(Arc::clone(&transport))]),
     );
 
     let report = repair::run(&ctx, RepairOpts::default())
@@ -403,7 +407,7 @@ async fn repair_skips_a_tag_conflict_and_points_at_the_incident() {
         .ledger
         .lock()
         .await
-        .incidents(IncidentFilter {
+        .incidents(&IncidentFilter {
             state: Some(IncidentState::Open),
             kind: Some(IncidentKind::TagConflict),
             artifact_key: None,
@@ -422,7 +426,8 @@ async fn repair_heals_a_corrupt_local_blob_when_every_remote_is_healthy() {
     let mut ledger = Ledger::open(state.path()).expect("ledger");
     let root = tempfile::tempdir().expect("rsync root");
     let recorder = RecordingTarget::new("rsync", root.path());
-    let targets = TargetSet::from_targets(vec![recorder.clone()]);
+    let target = Arc::clone(&recorder);
+    let targets = TargetSet::from_targets(vec![target]);
 
     let package = b"the only local copy is corrupt".to_vec();
     let artifact = package_artifact(&package, "19.4.46");
@@ -438,7 +443,7 @@ async fn repair_heals_a_corrupt_local_blob_when_every_remote_is_healthy() {
         state.path(),
         ledger,
         targets,
-        source_with(vec![transport.clone()]),
+        source_with(vec![rung(Arc::clone(&transport))]),
     );
 
     // The finding the operator sees first.
@@ -506,7 +511,7 @@ async fn repair_replaces_a_corrupt_blob_and_restores_the_remote() {
         state.path(),
         ledger,
         targets,
-        source_with(vec![transport.clone()]),
+        source_with(vec![rung(Arc::clone(&transport))]),
     );
 
     let report = repair::run(&ctx, RepairOpts::default())
@@ -557,7 +562,7 @@ async fn a_failed_refill_keeps_the_corrupt_copy_and_reports_broken() {
         state.path(),
         ledger,
         targets,
-        source_with(vec![transport.clone()]),
+        source_with(vec![rung(Arc::clone(&transport))]),
     );
 
     let report = repair::run(&ctx, RepairOpts::default())
@@ -614,7 +619,7 @@ async fn repair_limit_stops_and_still_exits_two() {
         state.path(),
         ledger,
         targets,
-        source_with(vec![transport.clone()]),
+        source_with(vec![rung(Arc::clone(&transport))]),
     );
 
     let report = repair::run(

@@ -379,7 +379,8 @@ impl fmt::Display for DownloadError {
                 observed.sha256, observed.size
             ),
             Self::Io { path, source } => {
-                write!(formatter, "local i/o failed for {path:?}: {source}")
+                let path = path.display();
+                write!(formatter, "local i/o failed for {path}: {source}")
             }
             Self::Config { reason } => write!(formatter, "invalid download request: {reason}"),
         }
@@ -661,13 +662,14 @@ impl PayloadTransport for HttpsTransport {
                     // treated as an unknown offset and restarted from zero.
                     if let Some((start, total)) = content_range(&response) {
                         if start == resume_from && total > resume_from {
-                            return append_body(response, dest, remote_path, false, rate).await;
+                            return append_body(response, dest, remote_path, Open::Append, rate)
+                                .await;
                         }
                     }
                 }
                 200 => {
                     // The server ignored the range and sent the whole object.
-                    return append_body(response, dest, remote_path, true, rate).await;
+                    return append_body(response, dest, remote_path, Open::Truncate, rate).await;
                 }
                 416 => {}
                 status => return Err(status_error(remote_path, status)),
@@ -682,7 +684,7 @@ impl PayloadTransport for HttpsTransport {
             return Err(status_error(remote_path, status));
         }
 
-        append_body(response, dest, remote_path, true, rate).await
+        append_body(response, dest, remote_path, Open::Truncate, rate).await
     }
 }
 
@@ -701,21 +703,24 @@ async fn append_body(
     mut response: reqwest::Response,
     dest: &Path,
     remote_path: &str,
-    truncate: bool,
+    open: Open,
     rate: Option<&RateLimiter>,
 ) -> Result<u64, TransportError> {
-    let mut file = open_dest(dest, truncate).await?;
+    let mut file = open_dest(dest, open).await?;
     let mut written = 0_u64;
 
     while let Some(chunk) = response.chunk().await.map_err(|error| {
         TransportError::retryable(remote_path, format!("body read failed: {error}"))
     })? {
+        // A slice length always fits in `u64`: Rust pointers are at most 64
+        // bits wide.
+        let length = u64::try_from(chunk.len()).expect("a slice length fits in u64");
         file.write_all(&chunk)
             .await
             .map_err(|source| TransportError::local(dest, source))?;
-        written += chunk.len() as u64;
+        written += length;
         if let Some(rate) = rate {
-            rate.consume(chunk.len() as u64).await;
+            rate.consume(length).await;
         }
     }
 
@@ -743,14 +748,30 @@ fn status_error(remote_path: &str, status: u16) -> TransportError {
     }
 }
 
-/// Open `dest` for appending, or create it empty when `truncate`.
-async fn open_dest(dest: &Path, truncate: bool) -> Result<tokio::fs::File, TransportError> {
+/// How a destination file is opened for a transfer.
+///
+/// A resumed transfer may append to the partial that is already on disk; a
+/// restart from zero has to truncate it first, or the old prefix stays in
+/// front of the new bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Open {
+    /// Empty the file and write from the beginning.
+    Truncate,
+    /// Continue at the end of what is already there.
+    Append,
+}
+
+/// Open `dest`, emptying it first when `open` says to start over.
+async fn open_dest(dest: &Path, open: Open) -> Result<tokio::fs::File, TransportError> {
     let mut options = tokio::fs::OpenOptions::new();
     options.create(true).write(true);
-    if truncate {
-        options.truncate(true);
-    } else {
-        options.append(true);
+    match open {
+        Open::Truncate => {
+            options.truncate(true);
+        }
+        Open::Append => {
+            options.append(true);
+        }
     }
     options
         .open(dest)
@@ -835,7 +856,7 @@ async fn transfer_plain(
     }
 
     let mut data = ftp_timeout(remote_path, stream.retr_as_stream(path)).await?;
-    let mut file = open_dest(dest, false).await?;
+    let mut file = open_dest(dest, Open::Append).await?;
     let written = copy_data(&mut data, &mut file, remote_path, dest, rate).await?;
     ftp_timeout(remote_path, data.finish()).await?;
     file.flush()
@@ -870,7 +891,7 @@ async fn transfer_secure(
     }
 
     let mut data = ftp_timeout(remote_path, stream.retr_as_stream(path)).await?;
-    let mut file = open_dest(dest, false).await?;
+    let mut file = open_dest(dest, Open::Append).await?;
     let written = copy_data(&mut data, &mut file, remote_path, dest, rate).await?;
     ftp_timeout(remote_path, data.finish()).await?;
     file.flush()
@@ -968,9 +989,12 @@ where
         file.write_all(&buffer[..read])
             .await
             .map_err(|source| TransportError::local(dest, source))?;
-        written += read as u64;
+        // A read count always fits in `u64`: Rust pointers are at most 64 bits
+        // wide.
+        let length = u64::try_from(read).expect("a read count fits in u64");
+        written += length;
         if let Some(rate) = rate {
-            rate.consume(read as u64).await;
+            rate.consume(length).await;
         }
     }
 }
@@ -1205,7 +1229,7 @@ async fn dest_len(dest: &Path) -> Result<u64, DownloadError> {
     }
 }
 
-fn blocking_error(path: &Path, error: tokio::task::JoinError) -> DownloadError {
+fn blocking_error(path: &Path, error: &tokio::task::JoinError) -> DownloadError {
     DownloadError::Io {
         path: path.to_path_buf(),
         source: io::Error::other(format!("hashing task failed: {error}")),
@@ -1216,7 +1240,7 @@ async fn hash_file_blocking(path: &Path) -> Result<Hashes, DownloadError> {
     let owned = path.to_path_buf();
     tokio::task::spawn_blocking(move || hash_file(&owned))
         .await
-        .map_err(|error| blocking_error(path, error))?
+        .map_err(|error| blocking_error(path, &error))?
         .map_err(|source| DownloadError::Io {
             path: path.to_path_buf(),
             source,
@@ -1227,7 +1251,7 @@ async fn hash_prefix_blocking(path: &Path, len: u64) -> Result<Hasher, DownloadE
     let owned = path.to_path_buf();
     tokio::task::spawn_blocking(move || Hasher::read_prefix(&owned, len))
         .await
-        .map_err(|error| blocking_error(path, error))?
+        .map_err(|error| blocking_error(path, &error))?
         .map_err(|source| DownloadError::Io {
             path: path.to_path_buf(),
             source,
@@ -1242,7 +1266,7 @@ async fn hash_tail_blocking(
     let owned = path.to_path_buf();
     tokio::task::spawn_blocking(move || primed.read_tail(&owned, offset))
         .await
-        .map_err(|error| blocking_error(path, error))?
+        .map_err(|error| blocking_error(path, &error))?
         .map_err(|source| DownloadError::Io {
             path: path.to_path_buf(),
             source,

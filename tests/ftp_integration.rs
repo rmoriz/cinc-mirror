@@ -17,7 +17,7 @@ const REMOTE: &str = "stable/cinc/19.4.46/debian/13/cinc_19.4.46-1_amd64.deb";
 #[tokio::test]
 async fn ftp_roundtrip_matches_hash() {
     let body: Vec<u8> = (0..96 * 1024 + 23)
-        .map(|index| (index % 251) as u8)
+        .map(|index| u8::try_from(index % 251).expect("pattern byte stays in range"))
         .collect();
 
     let root = tempfile::tempdir().expect("ftp root");
@@ -45,7 +45,7 @@ async fn ftp_roundtrip_matches_hash() {
         sha512: None,
         sha1: None,
         md5: None,
-        size: Some(body.len() as u64),
+        size: Some(u64::try_from(body.len()).expect("size fits in u64")),
     };
 
     let partial = store.partial_path(&digest).expect("partial path");
