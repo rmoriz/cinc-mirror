@@ -98,7 +98,11 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # A link to a private item or a stale doc example is a doc bug; fail on it
+      # like clippy fails on a warning instead of letting it scroll past.
       - run: cargo doc --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
 
   no-live-network:
     name: tests without network

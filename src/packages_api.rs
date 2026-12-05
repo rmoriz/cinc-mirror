@@ -25,10 +25,10 @@
 //!
 //! # Paging
 //!
-//! Listings ask for [`PAGE_SIZE`] items per page, follow a `rel="next"` `Link`
+//! Listings ask for `PAGE_SIZE` items per page, follow a `rel="next"` `Link`
 //! when GitHub sends one, and otherwise advance `page` themselves while a full
-//! page comes back, for at most [`MAX_PAGES`] pages. A page shorter than
-//! [`PAGE_SIZE`] ends the listing: GitHub does not reliably send a `Link`. A
+//! page comes back, for at most `MAX_PAGES` pages. A page shorter than
+//! `PAGE_SIZE` ends the listing: GitHub does not reliably send a `Link`. A
 //! `Link` is followed as sent, even to another host, so the token travels with
 //! it.
 //!

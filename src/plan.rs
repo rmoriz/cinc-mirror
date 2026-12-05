@@ -109,7 +109,7 @@ pub struct Plan {
     /// so each entry mirrors the overall totals.
     pub by_target: BTreeMap<String, GroupTotals>,
     /// Largest single artifacts as `(canonical key, bytes)`, at most
-    /// [`LARGEST_LIMIT`] entries, size descending then key ascending.
+    /// `LARGEST_LIMIT` entries, size descending then key ascending.
     pub largest: Vec<(String, u64)>,
     /// Free-space report for the state directory.
     pub space: SpaceCheck,

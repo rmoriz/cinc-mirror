@@ -189,7 +189,7 @@ pub struct OciConfig {
     /// [`DEFAULT_IDLE_READ_TIMEOUT`].
     pub idle_read_timeout: Duration,
     /// Budget for one complete request: connection, request body, response
-    /// headers and the body reads between [`Registry::send_once`] callers.
+    /// headers and the body reads between `Registry::send_once` callers.
     ///
     /// A registry that accepts a connection and then stops reading our PATCH
     /// body never returns from `send()`; this bounds that wedge. Defaults to
@@ -596,8 +596,8 @@ impl Registry {
 
     /// Every tag in `repo`, sorted.
     ///
-    /// Tags are requested [`LIST_PAGE_LIMIT`] at a time and only a `Link` header
-    /// whose `rel` is `next` is followed, for at most [`LIST_PAGE_LIMIT`] pages.
+    /// Tags are requested `LIST_PAGE_LIMIT` at a time and only a `Link` header
+    /// whose `rel` is `next` is followed, for at most `LIST_PAGE_LIMIT` pages.
     /// A repository that was never published answers `404` and yields an empty
     /// list.
     ///

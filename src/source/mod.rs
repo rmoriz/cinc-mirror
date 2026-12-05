@@ -154,7 +154,7 @@ impl HttpFetcher {
     /// Build the HTTPS client for `config`.
     ///
     /// The client is restricted to HTTPS redirect targets, at most
-    /// [`MAX_REDIRECTS`] hops and the configured host.
+    /// `MAX_REDIRECTS` hops and the configured host.
     ///
     /// # Errors
     ///

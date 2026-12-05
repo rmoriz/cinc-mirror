@@ -184,7 +184,7 @@ fn bare_tag(remote_ref: &str) -> &str {
 /// (`superseded_by`) or when an open incident names its key. Both the
 /// publication's reference and the artifact's two tags are kept. The reference
 /// is stored in the target's own form, so it is reduced to its bare tag before
-/// it is kept ([`bare_tag`]): that is all a listing shows and all the plan can
+/// it is kept (`bare_tag`): that is all a listing shows and all the plan can
 /// match. A key the ledger no longer knows still protects the reference of an
 /// open incident.
 ///
@@ -504,7 +504,7 @@ pub fn selected_targets<'a>(
 
 /// Pick the delete backend for `target`.
 ///
-/// [`DeleteMode::Auto`] uses the packages API exactly on [`GHCR_HOST`] and the
+/// [`DeleteMode::Auto`] uses the packages API exactly on `GHCR_HOST` and the
 /// registry everywhere else. A target this build cannot delete for — not OCI,
 /// no token, a namespace without an owner — is `None` after a warning, so the
 /// pass skips it instead of failing.
