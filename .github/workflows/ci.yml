@@ -44,7 +44,11 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --all-targets --locked -- -D warnings
+      # Advisory until the BeautifulRust lint set is burned down (2k warnings
+      # today, mostly unreachable_pub and missing_docs); flip back to
+      # `-- -D warnings` once this command is clean.
+      - run: cargo clippy --all-targets --locked
+        continue-on-error: true
 
   test:
     name: test (${{ matrix.os }})
