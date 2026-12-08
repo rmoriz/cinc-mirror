@@ -304,11 +304,7 @@ fn empty_config_uses_documented_defaults() {
     assert_eq!(config.max_bandwidth, "0");
     assert_eq!(
         config.transport,
-        vec![
-            TransportKind::Ftp,
-            TransportKind::Ftps,
-            TransportKind::Https
-        ]
+        vec![TransportKind::Ftp, TransportKind::Https]
     );
     assert_eq!(config.metadata_transport, TransportKind::Https);
     assert_eq!(config.min_version, None);

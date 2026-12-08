@@ -2208,7 +2208,7 @@ async fn run_records_order_and_summary_in_the_run_row() {
     assert_eq!(row.outcome.as_deref(), Some("success"));
     assert_eq!(row.summary["published"], json!(summary.published));
     assert_eq!(row.summary["exit_code"], json!(0));
-    assert_eq!(row.transport_order, vec!["ftp", "ftps", "https"]);
+    assert_eq!(row.transport_order, vec!["ftp", "https"]);
 }
 
 // Prune at the end of a run ---------------------------------------------------

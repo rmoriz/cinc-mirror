@@ -24,7 +24,8 @@ use async_trait::async_trait;
 use cinc_mirror::config::TransportKind;
 use cinc_mirror::hash::{hash_reader, ExpectedHashes};
 use cinc_mirror::source::transport::{
-    DownloadError, FtpTransport, HttpsTransport, PayloadTransport, RetryPolicy, TransportError,
+    DownloadError, FtpTransport, FtpsTransport, HttpsTransport, PayloadTransport, RetryPolicy,
+    TransportError,
 };
 use cinc_mirror::source::{Fetched, Fetcher, Source, SourceError};
 use url::Url;
@@ -501,6 +502,29 @@ async fn ftp_reports_a_missing_path_as_not_found() {
     );
 }
 
+#[tokio::test]
+async fn ftps_against_a_server_without_tls_fails_the_rung_not_the_ladder() {
+    // A server with no TLS configured refuses the upgrade, and the rung must
+    // report a failure the ladder can survive. (`ftp.osuosl.org` answers the
+    // specific `530` this helpers reclassifies; the mapping itself is covered by
+    // the unit test in `source::transport`.)
+    let root = tempfile::tempdir().expect("temp dir");
+    std::fs::create_dir_all(root.path().join("pub/cinc/files")).expect("fixture dir");
+    let server = support::start_ftp(root.path().to_path_buf()).await;
+    let transport = FtpsTransport::new("127.0.0.1", server.port, "pub/cinc/files");
+    let (_dir, dest) = empty_dest();
+
+    let error = transport
+        .fetch("stable/cinc/absent.deb", &dest, 0)
+        .await
+        .expect_err("the server does not speak TLS");
+
+    assert!(
+        !error.is_fatal(),
+        "a refused upgrade must leave the ladder intact: {error:?}"
+    );
+}
+
 // Ladder ----------------------------------------------------------------------
 
 #[tokio::test]
@@ -560,6 +584,63 @@ async fn a_corrupt_rung_outranks_a_later_transport_failure() {
     assert_eq!(corrupt.calls(), 1);
     assert_eq!(failing.calls(), 3, "the later rung still retries");
     assert!(!dest.exists(), "the corrupt partial must be deleted");
+}
+
+#[tokio::test]
+async fn a_corrupt_rung_outranks_a_later_permanent_failure() {
+    // The failure this mirrors: the FTP rung serves the whole file and it hashes
+    // wrong, then the FTPS rung refuses the TLS upgrade with a `530`. The ladder
+    // used to abort on that `Auth` error and report a login failure, hiding the
+    // mismatch that is the real problem.
+    let wrong = b"complete but wrong";
+    let promised = b"what the metadata promised";
+    let corrupt = serving(TransportKind::Ftp, wrong);
+    let refusing = FakeTransport::new(TransportKind::Ftps, |_call, _dest, _from| {
+        Err(TransportError::Auth {
+            path: REMOTE.to_string(),
+            reason: "ftp 530: 530 Please login with USER and PASS.".to_string(),
+        })
+    });
+    let (_dir, dest) = empty_dest();
+
+    let error = source_with(
+        vec![erased(Arc::clone(&corrupt)), erased(Arc::clone(&refusing))],
+        no_retry(),
+    )
+    .download(REMOTE, &dest, &expected_for(promised))
+    .await
+    .expect_err("no rung verified the bytes");
+
+    match error {
+        DownloadError::Corrupt { expected, observed } => {
+            assert_eq!(expected, sha256_of(promised));
+            assert_eq!(observed.sha256, sha256_of(wrong));
+        }
+        other => panic!("the mismatch must outrank the later auth error: {other:?}"),
+    }
+    assert_eq!(corrupt.calls(), 1, "a corrupt completion is not retried");
+    assert_eq!(refusing.calls(), 1, "a fatal rung is not retried");
+    assert!(!dest.exists(), "the corrupt partial must be deleted");
+}
+
+#[tokio::test]
+async fn a_corrupt_rung_does_not_swallow_a_missing_payload() {
+    // Without a corrupt completion a 404 still means "upstream lost the file",
+    // which the runner turns into an incident instead of a failed run.
+    let missing = FakeTransport::new(TransportKind::Ftp, |_call, _dest, _from| {
+        Err(TransportError::NotFound {
+            path: REMOTE.to_string(),
+        })
+    });
+    let (_dir, dest) = empty_dest();
+
+    let error = source_with(vec![erased(Arc::clone(&missing))], no_retry())
+        .download(REMOTE, &dest, &expected_for(b"absent"))
+        .await
+        .expect_err("a missing payload is an error");
+
+    assert!(error.is_not_found(), "{error:?}");
+    assert!(matches!(error, DownloadError::Rejected { .. }), "{error:?}");
 }
 
 #[tokio::test]

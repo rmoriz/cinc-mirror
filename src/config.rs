@@ -745,11 +745,7 @@ impl Default for Config {
             concurrency: 4,
             upload_concurrency: 2,
             max_bandwidth: "0".to_string(),
-            transport: vec![
-                TransportKind::Ftp,
-                TransportKind::Ftps,
-                TransportKind::Https,
-            ],
+            transport: vec![TransportKind::Ftp, TransportKind::Https],
             metadata_transport: TransportKind::Https,
             min_version: None,
             projects: Vec::new(),

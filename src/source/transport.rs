@@ -1,9 +1,15 @@
 //! Payload transport ladder.
 //!
 //! Package bytes are fetched over one of three transports, in the order the
-//! mirror configuration lists them (FTP, FTPS, HTTPS by default). Integrity is
+//! mirror configuration lists them (FTP, then HTTPS, by default). Integrity is
 //! not a transport property: every completed file is hashed and compared with
 //! the metadata's SHA-256 before a download counts as successful.
+//!
+//! FTPS is the third kind. It is not in the default ladder because the upstream
+//! mirror does not speak TLS: `ftp.osuosl.org` answers `AUTH TLS` with `530`, so
+//! the rung can never serve a byte. A refused upgrade is still reported as a
+//! rung-level failure rather than an authentication rejection, so a configured
+//! FTPS rung cannot end the ladder before HTTPS gets its turn.
 //!
 //! The ladder has three layers:
 //!
@@ -48,11 +54,10 @@ use crate::net::RateLimiter;
 use crate::source::{redirect_policy, USER_AGENT};
 
 /// Default ladder order when the caller does not configure one.
-pub const DEFAULT_TRANSPORTS: [TransportKind; 3] = [
-    TransportKind::Ftp,
-    TransportKind::Ftps,
-    TransportKind::Https,
-];
+///
+/// FTPS is deliberately absent: `ftp.osuosl.org` rejects `AUTH TLS` with `530`,
+/// so the rung cannot serve the payload and only costs three attempts.
+pub const DEFAULT_TRANSPORTS: [TransportKind; 2] = [TransportKind::Ftp, TransportKind::Https];
 
 /// Budget for one FTP control operation (connect, login, `SIZE`, `REST`, `RETR`
 /// reply, final reply).
@@ -811,11 +816,32 @@ async fn connect_secure(
         AsyncRustlsFtpStream::connect((host, endpoint.port)),
     )
     .await?;
-    let mut stream = ftp_timeout(remote_path, stream.into_secure(connector, host)).await?;
+    let mut stream = ftp_timeout(remote_path, stream.into_secure(connector, host))
+        .await
+        .map_err(|error| tls_upgrade_error(remote_path, error))?;
     stream.set_mode(Mode::Passive);
     ftp_timeout(remote_path, stream.login("anonymous", "anonymous")).await?;
     ftp_timeout(remote_path, stream.transfer_type(FileType::Binary)).await?;
     Ok(stream)
+}
+
+/// Reclassify a failed `AUTH TLS` as a rung-level failure.
+///
+/// A server without TLS support answers the upgrade command with `530`/`532`;
+/// `ftp.osuosl.org` replies `530 Please login with USER and PASS.` to both
+/// `AUTH SSL` and `AUTH TLS`. That refusal says nothing about the credentials
+/// this client would send later, and nothing about the other rungs, so it must
+/// not be reported as [`TransportError::Auth`] — that one is fatal and ends the
+/// ladder before HTTPS gets its turn. A refusal to log in after a successful
+/// upgrade keeps the fatal classification.
+fn tls_upgrade_error(remote_path: &str, error: TransportError) -> TransportError {
+    match error {
+        TransportError::Auth { reason, .. } => TransportError::protocol(
+            remote_path,
+            format!("the server refused the TLS upgrade: {reason}"),
+        ),
+        other => other,
+    }
 }
 
 /// A rustls connector trusting the Mozilla root program.
@@ -1091,11 +1117,20 @@ pub(crate) async fn download(
             match attempt_download(transport.as_ref(), remote_path, dest, expected, rate).await {
                 Ok(outcome) => return Ok(outcome),
                 Err(AttemptError::Permanent(source)) => {
+                    // A complete-but-wrong file names the bytes upstream
+                    // actually served; a later rung refusing the path or the
+                    // protocol only says that rung cannot help. The ladder
+                    // contract is that a corrupt completion outranks the
+                    // transport errors of later rungs, so report it instead of
+                    // the misleading rung error.
+                    if let Some((expected, observed)) = corrupt.take() {
+                        return Err(DownloadError::Corrupt { expected, observed });
+                    }
                     return Err(DownloadError::Rejected {
                         remote_path: remote_path.to_string(),
                         transport: kind,
                         source,
-                    })
+                    });
                 }
                 Err(AttemptError::Corrupt { expected, observed }) => {
                     // Wrong bytes are never retried on the same rung, but a
@@ -1278,16 +1313,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_default_ladder_is_ftp_then_ftps_then_https() {
+    fn the_default_ladder_is_ftp_then_https() {
         assert_eq!(
             DEFAULT_TRANSPORTS,
-            [
-                TransportKind::Ftp,
-                TransportKind::Ftps,
-                TransportKind::Https
-            ]
+            [TransportKind::Ftp, TransportKind::Https]
         );
         assert_eq!(RetryPolicy::default().attempts(), 3);
+    }
+
+    #[test]
+    fn a_refused_tls_upgrade_is_a_rung_failure_not_an_auth_rejection() {
+        // What `ftp.osuosl.org` answers to `AUTH TLS`.
+        let refusal = TransportError::Auth {
+            path: "x".to_string(),
+            reason: "ftp 530: 530 Please login with USER and PASS.".to_string(),
+        };
+
+        let mapped = tls_upgrade_error("stable/cinc/x.deb", refusal);
+
+        assert!(
+            matches!(mapped, TransportError::Protocol { .. }),
+            "{mapped:?}"
+        );
+        assert!(
+            !mapped.is_fatal(),
+            "a refused upgrade must let the ladder continue: {mapped:?}"
+        );
+        assert!(
+            mapped.to_string().contains("refused the TLS upgrade"),
+            "{mapped}"
+        );
+    }
+
+    #[test]
+    fn a_failed_login_after_the_upgrade_stays_fatal() {
+        // Only the upgrade path is reclassified; a 530 answering USER/PASS is a
+        // genuine credential rejection and keeps ending the ladder.
+        let rejected = TransportError::Auth {
+            path: "x".to_string(),
+            reason: "ftp 530: Login incorrect.".to_string(),
+        };
+
+        assert!(rejected.is_fatal());
     }
 
     #[test]

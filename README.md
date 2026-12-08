@@ -169,7 +169,7 @@ state_dir = "~/.local/state/cinc-mirror"
 concurrency = 4
 upload_concurrency = 2
 max_bandwidth = "0"                 # e.g. "40MiB/s"; 0 = unlimited
-transport = ["ftp", "ftps", "https"] # payload ladder, in order
+transport = ["ftp", "https"]        # payload ladder, in order; ftps optional
 metadata_transport = "https"
 min_version = "18"
 
