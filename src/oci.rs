@@ -68,7 +68,6 @@ use std::time::{Duration, Instant};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::engine::general_purpose::STANDARD_NO_PAD as BASE64_NO_PAD;
 use base64::Engine as _;
-use rand::Rng as _;
 use reqwest::header::{AUTHORIZATION, LOCATION, WWW_AUTHENTICATE};
 use reqwest::{Client, Method, Response, StatusCode};
 use serde_json::Value;
@@ -1148,7 +1147,7 @@ impl Registry {
             return base;
         }
         let jitter = u64::try_from(half.as_millis()).unwrap_or(u64::MAX);
-        half + Duration::from_millis(rand::thread_rng().gen_range(0..=jitter))
+        half + Duration::from_millis(rand::random_range(0..=jitter))
     }
 
     // Authentication ---------------------------------------------------------
