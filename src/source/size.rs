@@ -7,8 +7,9 @@
 //!    `type=file;size=N;` records answer every file at once;
 //! 2. if `MLSD` is unsupported, `SIZE` for every `*.metadata.json` sibling
 //!    basename on the same connection;
-//! 3. if FTP is unreachable, `HEAD` each package URL and read
-//!    `Content-Length`.
+//! 3. if FTP is unreachable — or the payload ladder has no FTP rung, which is
+//!    what a `transport = ["https"]` configuration means — `HEAD` each package
+//!    URL and read `Content-Length`.
 //!
 //! Failures on the last rung drop that file from the map rather than failing a
 //! plan: sizes are advisory, and the plan still reports its totals from what
@@ -18,6 +19,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use crate::config::TransportKind;
 use crate::source::{ensure_https, join_path, Source, SourceError, Trailing};
 
 /// Budget for one FTP control operation.
@@ -40,11 +42,27 @@ impl Source {
     pub async fn sizes(&self, dir: &str) -> Result<HashMap<String, u64>, SourceError> {
         let ftp_path = join_ftp_path(&self.ftp_base_path, dir)?;
 
-        if let Some(sizes) = self.ftp_sizes(dir, &ftp_path).await? {
-            Ok(sizes)
-        } else {
-            let names = self.package_basenames(dir).await?;
-            Ok(self.head_sizes(dir, &names).await)
+        if self.ftp_payload_enabled() {
+            if let Some(sizes) = self.ftp_sizes(dir, &ftp_path).await? {
+                return Ok(sizes);
+            }
+        }
+
+        let names = self.package_basenames(dir).await?;
+        Ok(self.head_sizes(dir, &names).await)
+    }
+
+    /// Whether the payload ladder contains an FTP rung.
+    ///
+    /// The advisory size probe answers over FTP when it can, so a ladder without
+    /// FTP must not open one: a retired or filtered FTP port would cost the
+    /// probe's timeout for every directory of the crawl.
+    fn ftp_payload_enabled(&self) -> bool {
+        let is_ftp =
+            |kind: &TransportKind| matches!(kind, TransportKind::Ftp | TransportKind::Ftps);
+        match &self.payload {
+            Some(ladder) => ladder.iter().any(|rung| is_ftp(&rung.kind())),
+            None => self.transports.iter().any(is_ftp),
         }
     }
 

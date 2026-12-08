@@ -445,6 +445,38 @@ async fn ftp_size_fallback_resolves_sizes() {
     );
 }
 
+#[tokio::test]
+async fn sizes_skip_ftp_when_the_ladder_has_no_ftp_rung() {
+    // `transport = ["https"]` must not open an FTP connection for advisory
+    // sizes: the retired or filtered port would cost a timeout per directory.
+    // The live FTP server below would answer `SIZE` with 1234; the HEAD length
+    // must win, which only happens when the probe is skipped.
+    let root = tempfile::tempdir().expect("temp dir");
+    let dir = root.path().join("stable/cinc/19.4.46/debian/13");
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+    let package = "cinc_19.4.46-1_amd64.deb";
+    std::fs::write(dir.join(package), vec![0_u8; 1234]).expect("package fixture");
+    std::fs::write(dir.join(format!("{package}.metadata.json")), "{}").expect("metadata fixture");
+
+    let server = support::start_ftp(root.path().to_path_buf()).await;
+    let fake = std::sync::Arc::new(fixture());
+    let source = Source::with_fetcher(fake, Url::parse(HTTPS_BASE).expect("base url"))
+        .with_ftp("127.0.0.1", server.port, "")
+        .with_transport_kinds(vec![cinc_mirror::config::TransportKind::Https]);
+
+    let sizes = source
+        .sizes("stable/cinc/19.4.46/debian/13")
+        .await
+        .expect("sizes");
+
+    assert_eq!(
+        sizes.get(package),
+        Some(&1000),
+        "the HTTPS Content-Length must answer, not the reachable FTP SIZE"
+    );
+    assert_eq!(sizes.get("cinc_19.4.46-1_arm64.deb"), Some(&2000));
+}
+
 // Crawl ----------------------------------------------------------------------
 
 #[tokio::test]

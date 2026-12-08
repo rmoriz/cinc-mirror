@@ -366,6 +366,16 @@ impl Source {
         self
     }
 
+    /// Set the configured payload transports without building them.
+    ///
+    /// [`Source::new`] takes the kinds from [`SourceConfig::transports`]; this
+    /// seam pins a ladder for tests that do not need the rungs themselves.
+    #[must_use]
+    pub fn with_transport_kinds(mut self, transports: Vec<TransportKind>) -> Self {
+        self.transports = transports;
+        self
+    }
+
     /// List the entries directly below `dir`.
     ///
     /// `dir` is relative to the configured HTTPS base and may be written with or
