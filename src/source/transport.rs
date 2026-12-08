@@ -39,7 +39,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use rand::Rng as _;
 use reqwest::header::{CONTENT_RANGE, RANGE};
 use reqwest::Client;
 use suppaftp::tokio::{AsyncFtpStream, AsyncRustlsConnector, AsyncRustlsFtpStream};
@@ -259,7 +258,7 @@ impl RetryPolicy {
             return base;
         }
         let jitter = u64::try_from(half.as_millis()).unwrap_or(u64::MAX);
-        half + Duration::from_millis(rand::thread_rng().gen_range(0..=jitter))
+        half + Duration::from_millis(rand::random_range(0..=jitter))
     }
 }
 

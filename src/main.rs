@@ -66,7 +66,6 @@ use cinc_mirror::store::{Store, StoreError};
 use cinc_mirror::targets::{TargetError, TargetSet};
 use cinc_mirror::verify::{self, VerifyError};
 use clap::Parser;
-use rand::Rng as _;
 use serde_json::json;
 
 /// Directory below the state directory holding the ledger worktree.
@@ -355,7 +354,7 @@ fn ci_environment() -> bool {
 fn new_run_id() -> String {
     let now = Utc::now();
     let mut random = [0_u8; 4];
-    rand::thread_rng().fill(&mut random);
+    rand::fill(&mut random[..]);
     let mut suffix = String::with_capacity(random.len() * 2);
     for byte in random {
         // Formatting into a `String` cannot fail.
