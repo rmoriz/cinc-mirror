@@ -316,6 +316,9 @@ struct ArtifactReport {
     published: usize,
     failed: usize,
     unrecoverable: usize,
+    /// Whether upstream served bytes that contradict its own metadata, and the
+    /// line that names the mismatch when it did.
+    unverifiable: Option<String>,
     incidents: usize,
     incidents_unrecoverable: usize,
     fully_published: bool,
@@ -365,8 +368,53 @@ enum Downloaded {
     },
     /// Upstream no longer serves the payload; an incident records the hole.
     Gone(ArtifactReport),
+    /// The payload arrived complete but does not match its metadata, so the
+    /// artifact is skipped and reported instead of failing the run.
+    Unverifiable(ArtifactReport),
     /// The download failed; the next run retries it.
     Failed(ArtifactReport),
+}
+
+/// Why an artifact never reached the store.
+enum Skip {
+    /// Upstream lists the payload but no longer serves it.
+    Unrecoverable,
+    /// The bytes arrived complete and contradict the metadata; the line names
+    /// the mismatch for the end-of-run report.
+    Unverifiable(String),
+    /// The download failed for a reason the next run may not hit again.
+    Failed,
+}
+
+/// The report for an artifact that was not stored, in the shape the summary
+/// folds: an `Unrecoverable` one counts as unrecoverable, an `Unverifiable` one
+/// carries the mismatch line, and a `Failed` one fails the run.
+fn skipped_report(
+    artifact: &Artifact,
+    skip: Skip,
+    incidents: usize,
+    incidents_unrecoverable: usize,
+) -> ArtifactReport {
+    let (failed, unrecoverable, unverifiable) = match skip {
+        Skip::Unrecoverable => (0, 1, None),
+        Skip::Unverifiable(line) => (0, 0, Some(line)),
+        Skip::Failed => (1, 0, None),
+    };
+
+    ArtifactReport {
+        key: artifact.key(),
+        version: artifact.version.clone(),
+        sha256: artifact.sha256.clone(),
+        downloaded: false,
+        bytes: 0,
+        published: 0,
+        failed,
+        unrecoverable,
+        unverifiable,
+        incidents,
+        incidents_unrecoverable,
+        fully_published: false,
+    }
 }
 
 /// What a publication round produced.
@@ -452,6 +500,7 @@ impl Job<'_> {
             published: log.published,
             failed: log.failed,
             unrecoverable: 0,
+            unverifiable: None,
             incidents: incidents + log.incidents,
             incidents_unrecoverable: 0,
             fully_published: log.failed == 0 && log.holders.len() == self.targets.len(),
@@ -469,9 +518,9 @@ impl Job<'_> {
                     downloaded: true,
                     bytes,
                 }),
-                Downloaded::Gone(report) | Downloaded::Failed(report) => {
-                    Ok(Fetched::Reported(report))
-                }
+                Downloaded::Gone(report)
+                | Downloaded::Failed(report)
+                | Downloaded::Unverifiable(report) => Ok(Fetched::Reported(report)),
             };
         }
 
@@ -566,19 +615,31 @@ impl Job<'_> {
                     %error,
                     "payload gone upstream; incident recorded"
                 );
-                Ok(Downloaded::Gone(ArtifactReport {
-                    key: artifact.key(),
-                    version: artifact.version.clone(),
-                    sha256: artifact.sha256.clone(),
-                    downloaded: false,
-                    bytes: 0,
-                    published: 0,
-                    failed: 0,
-                    unrecoverable: 1,
-                    incidents: incidents + usize::from(new),
-                    incidents_unrecoverable: usize::from(new),
-                    fully_published: false,
-                }))
+                Ok(Downloaded::Gone(skipped_report(
+                    artifact,
+                    Skip::Unrecoverable,
+                    incidents + usize::from(new),
+                    usize::from(new),
+                )))
+            }
+            Err(error) if error.is_corrupt() => {
+                // The bytes arrived complete and still do not match: upstream
+                // published data that contradicts its own metadata. Another
+                // transport cannot help, and a dangling row must not fail every
+                // run, so the artifact is skipped and reported. It stays
+                // unsatisfied, so a later run picks it up once upstream
+                // republishes consistent bytes and hashes.
+                tracing::warn!(
+                    artifact = %artifact.key(),
+                    %error,
+                    "payload does not match its metadata; skipping it"
+                );
+                Ok(Downloaded::Unverifiable(skipped_report(
+                    artifact,
+                    Skip::Unverifiable(format!("{}: {error}", artifact.key())),
+                    incidents,
+                    incidents,
+                )))
             }
             Err(error) => {
                 tracing::warn!(
@@ -586,19 +647,12 @@ impl Job<'_> {
                     %error,
                     "download failed; the next run retries it"
                 );
-                Ok(Downloaded::Failed(ArtifactReport {
-                    key: artifact.key(),
-                    version: artifact.version.clone(),
-                    sha256: artifact.sha256.clone(),
-                    downloaded: false,
-                    bytes: 0,
-                    published: 0,
-                    failed: 1,
-                    unrecoverable: 0,
+                Ok(Downloaded::Failed(skipped_report(
+                    artifact,
+                    Skip::Failed,
                     incidents,
-                    incidents_unrecoverable: incidents,
-                    fully_published: false,
-                }))
+                    incidents,
+                )))
             }
         }
     }
@@ -1252,6 +1306,10 @@ fn fold_reports(summary: &mut Summary, reports: &[ArtifactReport]) {
         summary.published += report.published;
         summary.failed += report.failed;
         summary.unrecoverable += report.unrecoverable;
+        summary.unverifiable += usize::from(report.unverifiable.is_some());
+        if let Some(line) = &report.unverifiable {
+            summary.unverifiable_lines.push(line.clone());
+        }
         summary.incidents_opened += report.incidents;
         summary.incidents_unrecoverable += report.incidents_unrecoverable;
         summary.bytes_downloaded = summary.bytes_downloaded.saturating_add(report.bytes);

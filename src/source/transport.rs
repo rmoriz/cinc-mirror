@@ -329,6 +329,17 @@ pub enum DownloadError {
 }
 
 impl DownloadError {
+    /// Whether the failure is a verification mismatch.
+    ///
+    /// The file arrived complete and its bytes disagree with the metadata. No
+    /// transport can fix that — upstream published inconsistent data — and the
+    /// artifact row stays queued, so a later run picks it up again. The runner
+    /// therefore reports it as skipped rather than failing the run.
+    #[must_use]
+    pub fn is_corrupt(&self) -> bool {
+        matches!(self, Self::Corrupt { .. })
+    }
+
     /// Whether upstream permanently lacks the payload (`404`/`410`).
     ///
     /// A rung that refuses the path as missing is final: no other rung can serve
@@ -1398,6 +1409,36 @@ mod tests {
         );
         assert!(endpoint.remote_path("../etc/passwd").is_err());
         assert!(endpoint.remote_path("stable/../../etc").is_err());
+    }
+
+    #[test]
+    fn only_a_verification_mismatch_counts_as_corrupt() {
+        let corrupt = DownloadError::Corrupt {
+            expected: "a".repeat(64),
+            observed: Box::new(Hashes {
+                sha256: "b".repeat(64),
+                sha512: None,
+                sha1: None,
+                md5: None,
+                size: 7,
+            }),
+        };
+        assert!(corrupt.is_corrupt());
+        assert!(!corrupt.is_not_found(), "a mismatch is not a missing file");
+
+        assert!(!DownloadError::Rejected {
+            remote_path: "x".to_string(),
+            transport: TransportKind::Https,
+            source: TransportError::Retryable {
+                path: "x".to_string(),
+                reason: "reset".to_string(),
+            },
+        }
+        .is_corrupt());
+        assert!(!DownloadError::Config {
+            reason: "no route".to_string()
+        }
+        .is_corrupt());
     }
 
     #[test]

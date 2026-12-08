@@ -1071,6 +1071,11 @@ fn print_summary(summary: &Summary, output: Output) {
             for line in &summary.prune_lines {
                 println!("{line}");
             }
+            // Skipped artifacts keep their mismatch visible at the end of the
+            // run; the summary line stays last so a log grep keeps working.
+            for line in summary.unverifiable_report() {
+                println!("{line}");
+            }
             println!("{}", summary.to_text());
         }
     }

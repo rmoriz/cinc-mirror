@@ -1167,7 +1167,7 @@ async fn interrupted_upload_is_requeued_and_downloads_nothing() {
 }
 
 #[tokio::test]
-async fn corrupt_payload_fails_the_run_then_recovers() {
+async fn corrupt_payload_is_skipped_and_reported_then_recovers() {
     let dir = TempDir::new().expect("state dir");
     let package = one_package();
     let first_fixture = Fixture::new(dir.path(), std::slice::from_ref(&package), &["t1"], 1, 1);
@@ -1178,12 +1178,34 @@ async fn corrupt_payload_fails_the_run_then_recovers() {
     let first = run(&first_ctx, RunOpts::default())
         .await
         .expect("first run");
+    // Upstream served a complete file that contradicts its metadata. That is an
+    // upstream defect, not a failed run: the artifact is skipped, named in the
+    // report, and stays queued for a later run.
     assert_eq!(first.downloaded, 0);
-    assert_eq!(first.failed, 1);
+    assert_eq!(first.failed, 0);
+    assert_eq!(first.unverifiable, 1);
+    assert_eq!(first.exit_code, 0);
     assert_eq!(first.published, 0);
-    assert_eq!(first.exit_code, 2);
     assert!(!first_ctx.store.has(&sha256_hex(&package.body)));
     assert!(first_target.puts().is_empty());
+
+    let report = first.unverifiable_report();
+    assert_eq!(
+        report.len(),
+        2,
+        "a header and one artifact line: {report:?}"
+    );
+    assert!(report[0].starts_with("unverifiable (1):"), "{}", report[0]);
+    assert!(
+        report[1].contains("payload verification failed"),
+        "the mismatch must be printed: {}",
+        report[1]
+    );
+    assert!(
+        report[1].contains(&sha256_hex(&package.body)),
+        "the expected digest must be printed: {}",
+        report[1]
+    );
 
     let second_fixture = Fixture::new(dir.path(), std::slice::from_ref(&package), &["t1"], 1, 1);
     let second_ctx = second_fixture.ctx("run-2");
@@ -1192,6 +1214,7 @@ async fn corrupt_payload_fails_the_run_then_recovers() {
         .expect("second run");
     assert_eq!(second.downloaded, 1);
     assert_eq!(second.published, 1);
+    assert_eq!(second.unverifiable, 0);
     assert_eq!(second.exit_code, 0);
     assert!(second_ctx.store.has(&sha256_hex(&package.body)));
 }

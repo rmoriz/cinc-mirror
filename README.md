@@ -342,6 +342,15 @@ run retries it, but neither the download nor the incident counts as a failure:
 the issue carries the report, and the run stays green until upstream heals or an
 operator acknowledges it.
 
+A payload that downloads completely but does not hash to its published value is
+a different upstream defect: the bytes and the `.metadata.json` disagree. No
+transport can repair that, so the artifact is skipped and listed at the end of
+the run — one `unverifiable` line per artifact, naming the artifact, the
+expected and the observed digest. The row stays unsatisfied, so a later run picks
+it up again once upstream republishes consistent data. It never counts as
+`failed`, so one contradictory upstream file cannot paint every scheduled run
+red; the `--json` summary carries the count as `unverifiable`.
+
 ## Retention
 
 `[retention]` decides whether a run deletes publications the policies no longer

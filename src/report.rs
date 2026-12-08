@@ -143,6 +143,16 @@ pub struct Summary {
     pub skipped: usize,
     /// Failed downloads and failed publication attempts.
     pub failed: usize,
+    /// Artifacts skipped because the payload does not match its metadata.
+    ///
+    /// The file arrived complete, but its bytes disagree with the published
+    /// hash; no transport can fix that, so the artifact is skipped, reported at
+    /// the end of the run and retried by a later run. It stays out of
+    /// [`Summary::failed`] so one upstream mistake does not fail every run.
+    pub unverifiable: usize,
+    /// One line per [`Summary::unverifiable`] artifact, with the mismatch.
+    #[serde(skip)]
+    pub unverifiable_lines: Vec<String>,
     /// Artifacts upstream no longer serves (`404`); one incident records each.
     ///
     /// They stay out of [`Summary::failed`] so a permanently dangling upstream
@@ -197,6 +207,10 @@ impl Summary {
     /// condition even when other targets also failed. An `unrecoverable`
     /// incident is exempt: upstream served nothing, so nothing was left undone.
     ///
+    /// A skipped unverifiable payload never moves the code either: upstream
+    /// published bytes that contradict its own metadata, and the row stays
+    /// queued for a later run. It is reported, not retried into a red run.
+    ///
     /// Prune counts never move the code: the publish job succeeded, so a prune
     /// failure or a skipped prune target leaves [`EXIT_OK`] in a publish run.
     #[must_use]
@@ -211,6 +225,30 @@ impl Summary {
         self
     }
 
+    /// The report block for [`Summary::unverifiable`], empty when none.
+    ///
+    /// A caller prints these before the summary line so the mismatch stays
+    /// visible after the run instead of scrolling past as one warning among
+    /// thousands of download lines.
+    #[must_use]
+    pub fn unverifiable_report(&self) -> Vec<String> {
+        if self.unverifiable_lines.is_empty() {
+            return Vec::new();
+        }
+
+        let mut lines = vec![format!(
+            "unverifiable ({}): upstream served bytes that do not match the metadata; \
+             skipped, retried by the next run",
+            self.unverifiable
+        )];
+        lines.extend(
+            self.unverifiable_lines
+                .iter()
+                .map(|line| format!("  {line}")),
+        );
+        lines
+    }
+
     /// The summary as one line, for logs and `--json`-less output.
     ///
     /// Field order is fixed so a grep or a diff over runs stays readable.
@@ -218,14 +256,15 @@ impl Summary {
     pub fn to_text(&self) -> String {
         format!(
             "discovered={} satisfied={} downloaded={} published={} skipped={} failed={} \
-             unrecoverable={} incidents={} open_incidents={} pruned={} prune_failed={} \
-             prune_deferred={} prune_skipped={} bytes={} exit={}",
+             unverifiable={} unrecoverable={} incidents={} open_incidents={} pruned={} \
+             prune_failed={} prune_deferred={} prune_skipped={} bytes={} exit={}",
             self.discovered,
             self.satisfied,
             self.downloaded,
             self.published,
             self.skipped,
             self.failed,
+            self.unverifiable,
             self.unrecoverable,
             self.incidents_opened,
             self.open_incidents,
@@ -297,16 +336,43 @@ mod tests {
         assert_eq!(
             summary.to_text(),
             "discovered=3 satisfied=1 downloaded=2 published=4 skipped=0 failed=0 \
-             unrecoverable=0 incidents=0 open_incidents=1 pruned=0 prune_failed=0 \
-             prune_deferred=0 prune_skipped=0 bytes=2048 exit=0"
+             unverifiable=0 unrecoverable=0 incidents=0 open_incidents=1 pruned=0 \
+             prune_failed=0 prune_deferred=0 prune_skipped=0 bytes=2048 exit=0"
         );
         assert!(summary.to_json().contains("\"published\": 4"));
         assert!(summary.to_json().contains("\"queued\": 2"));
+        assert!(summary.to_json().contains("\"unverifiable\": 0"));
         assert!(summary.to_json().contains("\"open_incidents\": 1"));
         assert!(summary.to_json().contains("\"pruned\": 0"));
         assert!(summary.to_json().contains("\"prune_failed\": 0"));
         assert!(summary.to_json().contains("\"prune_skipped\": 0"));
         assert!(!summary.to_json().contains("prune_lines"));
+        assert!(!summary.to_json().contains("unverifiable_lines"));
+    }
+
+    #[test]
+    fn a_skipped_unverifiable_artifact_does_not_change_the_exit_code() {
+        let summary = Summary {
+            unverifiable: 1,
+            unverifiable_lines: vec!["stable/cinc/x: payload verification failed".to_string()],
+            ..Summary::default()
+        }
+        .finish();
+
+        assert_eq!(summary.exit_code, EXIT_OK);
+        assert_eq!(
+            summary.unverifiable_report(),
+            vec![
+                "unverifiable (1): upstream served bytes that do not match the metadata; \
+                 skipped, retried by the next run"
+                    .to_string(),
+                "  stable/cinc/x: payload verification failed".to_string(),
+            ]
+        );
+        assert!(
+            Summary::default().unverifiable_report().is_empty(),
+            "a clean run prints no block"
+        );
     }
 
     #[test]
