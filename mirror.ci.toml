@@ -19,6 +19,14 @@ state_dir = "~/.local/state/cinc-mirror"
 concurrency = 4
 upload_concurrency = 2
 
+# Payloads come from downloads.cinc.sh over HTTPS only. The OSU OSL mirror, the
+# only FTP host this binary knows, retires the FTP protocol on 2026-12-15
+# (https://osuosl.org/blog/ftp-protocol-retirement/), and it never spoke FTPS at
+# all. The ladder would fall through to HTTPS either way, but an FTP-first run
+# pays three refused connections and the ~3 s retry backoff per artifact for
+# nothing; the same setting also keeps the advisory size probe off FTP.
+transport = ["https"]
+
 [[projects]]
 id = "cinc"
 project = "cinc"

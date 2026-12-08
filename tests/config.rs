@@ -792,9 +792,24 @@ fn the_ci_config_follows_the_expected_major_lines() {
     }
 }
 
+#[test]
+fn the_ci_config_downloads_over_https_only() {
+    // The OSU OSL mirror retires the FTP protocol on 2026-12-15 and never spoke
+    // FTPS. The ladder falls through to HTTPS either way, but an FTP-first run
+    // pays three refused connections plus the retry backoff per artifact for
+    // nothing, and the advisory size probe follows the same setting.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("mirror.ci.toml");
+    let config = Config::load(Some(&path)).expect("CI config parses");
+
+    assert_eq!(
+        config.transport,
+        vec![TransportKind::Https],
+        "the scheduled run must not depend on FTP"
+    );
+}
+
 // CLI behaviour: exit codes are part of the contract even while commands are
 // stubs.
-
 #[test]
 fn config_check_prints_policies_without_secrets() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("mirror.toml.example");
