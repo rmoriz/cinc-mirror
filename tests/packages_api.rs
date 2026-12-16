@@ -341,6 +341,32 @@ async fn the_catalogue_is_paged_and_listed() {
     assert!(packages.contains(&"cinc-mirror/project-119".to_string()));
 }
 
+#[tokio::test]
+async fn a_catalogue_400_invalid_argument_cannot_list_packages() {
+    let mock = MockPackages::start().await;
+    mock.fail_catalogue_with(
+        400,
+        r#"{"message":"Invalid argument.","documentation_url":"https://docs.github.com/rest/packages/packages#list-packages-for-a-user","status":"400"}"#,
+    );
+
+    let error = client(&mock).packages().await.unwrap_err();
+
+    assert!(
+        matches!(error, PruneError::CatalogueUnavailable { .. }),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_catalogue_400_with_another_body_stays_a_list_failure() {
+    let mock = MockPackages::start().await;
+    mock.fail_catalogue_with(400, r#"{"message":"The value of page is invalid."}"#);
+
+    let error = client(&mock).packages().await.unwrap_err();
+
+    assert!(matches!(error, PruneError::List { .. }), "{error}");
+}
+
 #[test]
 fn construction_rejects_the_unusable() {
     let config = |base: &str, owner: &str, package: &str, token: &str| {

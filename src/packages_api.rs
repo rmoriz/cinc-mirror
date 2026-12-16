@@ -107,6 +107,27 @@ pub enum PruneError {
         reason: String,
     },
 
+    /// The token is not allowed to enumerate the owner's package catalogue.
+    ///
+    /// GitHub answers `400 Invalid argument` to the catalogue routes for a
+    /// GitHub Actions installation token (`GITHUB_TOKEN`) when
+    /// `package_type=container`, while the per-package versions and delete
+    /// routes keep working. The orphan sweep skips instead of failing the pass.
+    #[error(
+        "{}",
+        redact_secrets(&format!(
+            "packages api at {registry} cannot list packages for {repo}: {reason}"
+        ))
+    )]
+    CatalogueUnavailable {
+        /// API base the request went to.
+        registry: String,
+        /// `<owner>/<package>` path.
+        repo: String,
+        /// Redacted status and response body.
+        reason: String,
+    },
+
     /// A listing, a delete or the owner probe failed with an unexpected status.
     #[error(
         "{}",
@@ -536,7 +557,34 @@ impl PackagesClient {
             StatusCode::NOT_FOUND => Ok(Page::Missing),
             StatusCode::FORBIDDEN => Err(self.denied(response).await),
             StatusCode::METHOD_NOT_ALLOWED => Err(self.unsupported()),
+            StatusCode::BAD_REQUEST => Err(self.catalogue_bad_request(response).await),
             _ => Err(self.list_status(response).await),
+        }
+    }
+
+    /// Classify a `400` from the package catalogue.
+    ///
+    /// A `GITHUB_TOKEN` installation token cannot list container packages: the
+    /// catalogue answers `400 Invalid argument` while the versions routes
+    /// work. Any other `400` stays an ordinary listing failure.
+    async fn catalogue_bad_request(&self, response: Response) -> PruneError {
+        let status = response.status();
+        let body = self.body_text(response).await;
+        if body.contains("Invalid argument") {
+            PruneError::CatalogueUnavailable {
+                registry: self.registry.clone(),
+                repo: self.repo(),
+                reason: format!("HTTP {status}: {body}"),
+            }
+        } else {
+            PruneError::List {
+                registry: self.registry.clone(),
+                repo: self.repo(),
+                source: ApiFailure {
+                    status: status.as_u16(),
+                    message: format!("HTTP {status}: {body}"),
+                },
+            }
         }
     }
 

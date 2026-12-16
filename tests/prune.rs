@@ -1166,6 +1166,48 @@ async fn sweep_orphans_empties_unnamed_packages_and_spares_foreign_repositories(
 }
 
 #[tokio::test]
+async fn a_token_that_cannot_list_the_catalogue_still_prunes_configured_projects() {
+    let _log = log_guard().await;
+    let _guard = lock_env().await;
+    let _token = EnvVar::set("GHCR_TOKEN", "test-token");
+    let mock = MockPackages::start().await;
+    mock.owner_is_org("acme");
+    let version = mock.seed_version(
+        "mirror/cinc",
+        &["19.4.45"],
+        Utc::now() - ChronoDuration::hours(2),
+    );
+    // A GITHUB_TOKEN installation token gets this answer from the catalogue
+    // while the versions routes keep working.
+    mock.fail_catalogue_with(
+        400,
+        r#"{"message":"Invalid argument.","documentation_url":"https://docs.github.com/rest/packages/packages#list-packages-for-a-user","status":"400"}"#,
+    );
+    let state = tempfile::tempdir().expect("state dir");
+    let ledger = Ledger::open(state.path()).expect("ledger");
+
+    let ctx = packages_context(state.path(), ledger, &mock);
+    let report = prune(
+        &ctx,
+        &[PROJECT],
+        &Wanted::default(),
+        Opts::default().configured(&[PROJECT]).sweep_orphans(),
+    )
+    .await;
+
+    assert_eq!(report.pruned, 1, "{report:?}");
+    assert_eq!(report.failed, 0, "{report:?}");
+    assert_eq!(report.targets_skipped, Vec::<String>::new());
+    assert_eq!(report.exit_code, EXIT_OK);
+    assert_eq!(mock.deleted(), vec![version]);
+    assert!(
+        warnings().contains("skipping the orphan sweep"),
+        "{}",
+        warnings()
+    );
+}
+
+#[tokio::test]
 async fn a_finished_report_fails_only_for_failures_and_skips() {
     assert_eq!(PruneReport::default().finish().exit_code, EXIT_OK);
     assert_eq!(

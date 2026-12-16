@@ -54,6 +54,7 @@ struct MockState {
     omit_links: AtomicBool,
     failure: AtomicU16,
     delete_failure: AtomicU16,
+    catalogue_failure: Mutex<Option<(u16, String)>>,
     next_id: AtomicU64,
     packages: Mutex<BTreeSet<String>>,
     versions: Mutex<BTreeMap<String, Vec<SeededVersion>>>,
@@ -73,6 +74,7 @@ impl MockState {
             omit_links: AtomicBool::new(false),
             failure: AtomicU16::new(0),
             delete_failure: AtomicU16::new(0),
+            catalogue_failure: Mutex::new(None),
             next_id: AtomicU64::new(1),
             packages: Mutex::new(BTreeSet::new()),
             versions: Mutex::new(BTreeMap::new()),
@@ -193,7 +195,16 @@ async fn api(
 
     if parts.len() == 3 {
         return match method {
-            Method::GET => catalogue(&state, uri.query(), path),
+            Method::GET => {
+                if let Some((status, body)) = lock(&state.catalogue_failure).clone() {
+                    return (
+                        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                        body,
+                    )
+                        .into_response();
+                }
+                catalogue(&state, uri.query(), path)
+            }
             _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
         };
     }
@@ -395,6 +406,12 @@ impl MockPackages {
     /// Answer the next version `DELETE` with `status`, then delete again.
     pub(crate) fn fail_deletes_with(&self, status: u16) {
         self.state.delete_failure.store(status, Ordering::SeqCst);
+    }
+
+    /// Answer every catalogue listing with `status` and `body`, leaving the
+    /// versions and delete routes alone.
+    pub(crate) fn fail_catalogue_with(&self, status: u16, body: &str) {
+        *lock(&self.state.catalogue_failure) = Some((status, body.to_string()));
     }
 
     /// Register a package without any version.

@@ -780,6 +780,13 @@ async fn orphan_projects(
     };
     let packages = match client.packages().await {
         Ok(packages) => packages,
+        Err(PruneError::CatalogueUnavailable { reason, .. }) => {
+            warn!(
+                target = target.name.as_str(),
+                reason, "the token cannot list the package catalogue; skipping the orphan sweep"
+            );
+            return Some(Vec::new());
+        }
         Err(failure) => {
             let failure = list_failure(failure);
             if note_list_failure(target, failure, target.name.as_str(), report) {
@@ -1432,6 +1439,11 @@ fn list_failure(error: PruneError) -> ListFailure {
     match error {
         PruneError::Unsupported { .. } => ListFailure::Unsupported,
         PruneError::Denied { .. } => ListFailure::Denied(redact_secrets(&error.to_string())),
+        // Only the catalogue raises this, and `orphan_projects` handles it
+        // before classifying; a versions or delete call cannot reach here.
+        PruneError::CatalogueUnavailable { .. } => {
+            ListFailure::Failed(redact_secrets(&error.to_string()))
+        }
         other => ListFailure::Failed(redact_secrets(&other.to_string())),
     }
 }

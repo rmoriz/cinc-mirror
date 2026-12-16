@@ -390,6 +390,16 @@ An **ineligible** target — no `CINC_MIRROR_<TARGET>_API_TOKEN`, `GHCR_TOKEN` o
 is only warned about on stderr and appears in neither count: the run reports
 `pruned=0 ... failed=0 skipped=0`.
 
+A GitHub Actions `GITHUB_TOKEN` can list and delete versions of packages linked
+to the workflow repository, but it cannot list the owner's package catalogue:
+`GET /users|orgs/<owner>/packages?package_type=container` answers `400 Invalid
+argument` for container packages. The orphan sweep therefore cannot see
+packages of unconfigured projects under that token; it is skipped with a
+warning and does not count as a failure, while configured projects are
+reconciled normally. Configure `CINC_MIRROR_GHCR_API_TOKEN` (or `GHCR_TOKEN`)
+with a classic personal access token carrying `read:packages` to enable the
+sweep.
+
 Only the standalone command turns a denial or a `405` into a non-zero exit. In a
 scheduled `mirror` run a prune never moves the exit code: a denial raises
 `prune_failed` and reports the rest as `prune_deferred` in the summary and in
